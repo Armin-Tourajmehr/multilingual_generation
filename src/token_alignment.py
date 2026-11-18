@@ -1,4 +1,4 @@
-"""Character offsets for the original generated IDs, separate from model replay."""
+"""Text formatting and token offsets shared by replay and CPU reports."""
 from __future__ import annotations
 
 from operator import index
@@ -8,6 +8,15 @@ NO_OFFSET = (0, 0)
 # Prefix decoding is quadratic in the number of checked IDs. Cap that work
 # for long continuations while keeping an offset entry for every original ID.
 _MAX_PREFIX_TOKENS = 256
+
+
+def render_chat_prompt(tokenizer, prompt: str, template_kwargs: dict) -> str:
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": prompt}],
+        tokenize=False,
+        add_generation_prompt=True,
+        **template_kwargs,
+    )
 
 
 def tokenizer_special_ids(tokenizer) -> set[int]:

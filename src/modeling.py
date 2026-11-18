@@ -9,7 +9,7 @@ from typing import Any
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from .token_alignment import align_generated_token_offsets
+from .token_alignment import align_generated_token_offsets, render_chat_prompt
 
 
 @dataclass
@@ -161,15 +161,7 @@ def _format_inputs(loaded: LoadedModel, prompts: list[str]) -> list[str]:
     if not loaded.spec.get("use_chat_template", False):
         return prompts
     kwargs = loaded.spec.get("chat_template_kwargs") or {}
-    return [
-        loaded.tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}],
-            tokenize=False,
-            add_generation_prompt=True,
-            **kwargs,
-        )
-        for prompt in prompts
-    ]
+    return [render_chat_prompt(loaded.tokenizer, prompt, kwargs) for prompt in prompts]
 
 
 def _tokenize(loaded: LoadedModel, texts: list[str], max_length: int | None = None):

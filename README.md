@@ -329,6 +329,18 @@ The confusion and ratio reports include both prompt and generated tokens by defa
 
 The reference language \(A\) is the saved `input_language` in both phases. The ratios use the saved posteriors, which include the fitted language priors. Prompt scores are in-sample under the Aya GMM fit. The saved POS tags are produced with Stanza configured for the prompt language. These reports count model-token observations, while the paper averaged subtoken hidden states to obtain word representations before scoring. [Shani and Basirat, Sections 4.3 and 5](https://aclanthology.org/2025.blackboxnlp-1.7.pdf)
 
+### Prompt confusion on Aya text tokens
+
+Run this CPU report to count only the Aya text positions in saved chat-formatted Llama and Qwen prompts.
+
+```bash
+python scripts/plot_aya_prompt_confusion.py --config configs/local_config.yaml
+```
+
+Use the original run config so the template arguments and input token limit match. You can pass the saved `run_config.json` to `--config` along with `--results-dir` pointing to its `analysis_results` directory. The report defaults to `llama3_1_8b` and `qwen`. Use `--models` to select one, and `--layers` to select specific transformer layers. If the tokenizer has changed since the run, point the model's `model_name` at its original tokenizer snapshot in a copy of the config.
+
+The script reads `generated_outputs/<language>.parquet` for Aya text and saved prompt token IDs, and `prompt_token_posteriors/<language>.parquet` for the scores. It loads only the original fast tokenizer, checks that re-encoding reproduces the saved IDs, and keeps tokens whose character spans lie entirely inside the Aya text. The stored hidden states retain their original chat context. The existing `language_confusion` files stay available for comparison with the new `aya_prompt_confusion.pdf` and `aya_prompt_confusion.csv` under each model's `figures` directory. Use `--output-dir` to write them under a separate root.
+
 ## Other run metadata
 
 ```text

@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import csv
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 
 from .token_reports import atomic_report_path, iter_token_batches
 
@@ -16,6 +18,7 @@ class LanguageConfusionSummary:
     candidates: tuple[str, ...]
     layers: np.ndarray
     counts: np.ndarray
+    aya_text_only: bool = False
 
     @property
     def pooled_counts(self) -> np.ndarray:
@@ -29,15 +32,23 @@ def summarize_language_confusion(
     candidates: list[str],
     phase: str,
     layers: frozenset[int] | None = None,
+    aya_prompt_filter: Callable[[int, pa.RecordBatch], np.ndarray] | None = None,
 ) -> LanguageConfusionSummary:
     """Count argmax assignments per transformer layer without keeping token labels."""
+    if aya_prompt_filter is not None and phase != "prompt":
+        raise ValueError("Aya text filtering applies to prompt tokens.")
+    extra_columns = ("sequence_position", "token_id") if aya_prompt_filter is not None else ()
     n_languages = len(candidates)
     by_layer: dict[int, np.ndarray] = {}
-    for source_index, layer_ids, scores, _ in iter_token_batches(
-        model_dir, model=model, candidates=candidates, phase=phase, layers=layers,
+    for source_index, layer_ids, scores, batch in iter_token_batches(
+        model_dir, model=model, candidates=candidates, phase=phase, layers=layers, extra_columns=extra_columns,
     ):
         predictions = scores.argmax(axis=1)
         layer_numbers, layer_indices = np.unique(layer_ids, return_inverse=True)
+        if aya_prompt_filter is not None:
+            keep = aya_prompt_filter(source_index, batch)
+            layer_indices = layer_indices[keep]
+            predictions = predictions[keep]
         codes = layer_indices * n_languages + predictions
         totals = np.bincount(codes, minlength=len(layer_numbers) * n_languages).reshape(-1, n_languages)
         for layer, candidate_counts in zip(layer_numbers.tolist(), totals):
@@ -49,7 +60,7 @@ def summarize_language_confusion(
         raise ValueError(f"No scored {phase} tokens in the requested layers")
     sorted_layers = np.array(sorted(by_layer), dtype=np.int64)
     counts = np.stack([by_layer[layer] for layer in sorted_layers])
-    return LanguageConfusionSummary(phase, tuple(candidates), sorted_layers, counts)
+    return LanguageConfusionSummary(phase, tuple(candidates), sorted_layers, counts, aya_prompt_filter is not None)
 
 
 def _row_rates(counts: np.ndarray) -> np.ndarray:
@@ -108,6 +119,9 @@ def _write_pdf(path: Path, model: str, summaries: list[LanguageConfusionSummary]
                     "Prompt scores are in-sample for the Aya GMM fit. " if summary.phase == "prompt"
                     else "Generated tokens are grouped by their prompt language. "
                 )
+                if summary.aya_text_only:
+                    phase_label = "Aya text tokens"
+                    phase_caption = "Aya text positions retain their original chat context. Prompt scores are in-sample. "
                 n_languages = len(summary.candidates)
                 size = max(7.6, 5.2 + 0.24 * n_languages)
                 fig = plt.figure(figsize=(size + 1.0, size))

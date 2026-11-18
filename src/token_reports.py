@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Iterator
+from typing import Any, Iterator
 
 import numpy as np
 import pyarrow as pa
@@ -26,17 +26,21 @@ class TokenReportOptions:
     layers: frozenset[int] | None
     results_dir: Path
     output_dir: Path
+    config: dict[str, Any]
 
 
-def parse_report_args(description: str, *, default_phase: str | None = "both") -> TokenReportOptions:
+def parse_report_args(
+    description: str, *, default_phase: str | None = "both", default_models: tuple[str, ...] = (),
+) -> TokenReportOptions:
     parser = argparse.ArgumentParser(description=description)
     root = Path(__file__).resolve().parents[1]
     parser.add_argument("--config", type=Path, default=root / "configs" / "config.yaml")
     parser.add_argument("--results-dir", type=Path, help="Directory containing the saved model results.")
     parser.add_argument("--output-dir", type=Path, help="Root directory for reports. Defaults to the results directory.")
-    parser.add_argument("--models", nargs="+", help="Model keys to analyze. Defaults to the enabled models.")
+    model_default = ", ".join(default_models) if default_models else "the enabled models"
+    parser.add_argument("--models", nargs="+", help=f"Model keys to analyze. Defaults to {model_default}.")
     parser.add_argument("--layers", nargs="+", type=int, help="Transformer layer IDs to analyze. Defaults to all transformer layers.")
-    if default_phase is not None:
+    if default_phase == "both":
         parser.add_argument("--phase", choices=["both", *_TOKEN_DIRS], default=default_phase)
     args = parser.parse_args()
 
@@ -44,7 +48,9 @@ def parse_report_args(description: str, *, default_phase: str | None = "both") -
         cfg = load_config(args.config)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    models = args.models or [model for model, spec in cfg["models"].items() if spec.get("enabled", False)]
+    models = args.models or list(default_models) or [
+        model for model, spec in cfg["models"].items() if spec.get("enabled", False)
+    ]
     unknown = set(models).difference(cfg["models"])
     if unknown:
         parser.error(f"Unknown model keys: {', '.join(sorted(unknown))}")
@@ -55,13 +61,13 @@ def parse_report_args(description: str, *, default_phase: str | None = "both") -
         layers = frozenset(args.layers)
         if min(layers) < 1 or len(layers) != len(args.layers):
             parser.error("--layers requires unique positive transformer layer IDs.")
-    phase = getattr(args, "phase", "generated")
+    phase = getattr(args, "phase", default_phase or "generated")
     results_dir = args.results_dir or (
         Path(cfg["_repo_root"]) / cfg["outputs"]["root_dir"] / cfg["outputs"]["result_dir"]
     )
     return TokenReportOptions(
         models, cfg["languages"], tuple(_TOKEN_DIRS) if phase == "both" else (phase,),
-        layers, results_dir, args.output_dir or results_dir,
+        layers, results_dir, args.output_dir or results_dir, cfg,
     )
 
 

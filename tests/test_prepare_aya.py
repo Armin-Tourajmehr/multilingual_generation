@@ -1,4 +1,4 @@
-"""Offline checks for the Estonian Aya Collection supplement."""
+"""Offline checks for Aya Collection language supplements."""
 import csv
 from pathlib import Path
 import tempfile
@@ -111,7 +111,7 @@ class PrepareAyaTests(unittest.TestCase):
                 stream.shuffle.return_value = iter([row])
                 with mock.patch.object(prepare_aya, "load_dataset", return_value=stream), \
                      self.assertRaisesRegex(ValueError, message):
-                    prepare_aya._load_estonian_collection(2, 42)
+                    prepare_aya._load_collection_language("et", "Estonian", 2, 42)
 
     def test_greek_and_estonian_codes_work_without_optional_mapping_lookup(self):
         with mock.patch.dict("sys.modules", {"pycountry": None}):
@@ -119,6 +119,46 @@ class PrepareAyaTests(unittest.TestCase):
                 self.assertEqual(prepare_aya._map_aya_language_code(code), "el")
             for code in ("est", "et"):
                 self.assertEqual(prepare_aya._map_aya_language_code(code), "et")
+            for code in ("isl", "ice", "is"):
+                self.assertEqual(prepare_aya._map_aya_language_code(code), "is")
+            for code in ("nor", "no"):
+                self.assertEqual(prepare_aya._map_aya_language_code(code), "no")
+            self.assertEqual(prepare_aya._map_aya_language_code("swe"), "sv")
+            self.assertEqual(prepare_aya._map_aya_language_code("dan"), "da")
+
+    def test_nordic_config_exports_both_supplements_alongside_primary_languages(self):
+        self.cfg["languages"] = ["sv", "no", "is", "da"]
+        self.cfg["language_names"] = {"sv": "Swedish", "no": "Norwegian", "is": "Icelandic", "da": "Danish"}
+        self.primary = Dataset.from_list([
+            {"inputs": "Swedish prompt", "targets": "S", "language": "Swedish", "language_code": "swe"},
+            {"inputs": "Danish prompt", "targets": "D", "language": "Danish", "language_code": "dan"},
+        ])
+        def load(name, *args, **kwargs):
+            if name != prepare_aya.COLLECTION_DATASET:
+                return self.primary
+            subset = args[0]
+            code = {"icelandic": "isl", "norwegian": "nor"}[subset]
+            self.assertEqual(kwargs, {"split": "train", "streaming": True})
+            stream = mock.Mock()
+            stream.shuffle.return_value = iter([
+                {"id": 1, "inputs": f"{subset} A", "targets": "A", "language": code},
+                {"id": 2, "inputs": f"{subset} B", "targets": "B", "language": code},
+            ])
+            return stream
+        with mock.patch.object(prepare_aya, "load_config", return_value=self.cfg), \
+             mock.patch.object(prepare_aya, "load_dataset", side_effect=load) as fetch, \
+             mock.patch("sys.argv", ["prepare_aya.py"]):
+            prepare_aya.main()
+        self.assertEqual([call.args[1] for call in fetch.call_args_list if len(call.args) > 1],
+                         ["norwegian", "icelandic"])
+        for language, subset in (("no", "norwegian"), ("is", "icelandic")):
+            rows = self.read_csv(f"{language}.csv")
+            self.assertEqual(len(rows), 2)
+            self.assertEqual({row["final_language_code"] for row in rows}, {language})
+            self.assertEqual({row["source_config"] for row in rows}, {subset})
+        self.assertEqual(self.read_csv("sv.csv")[0]["inputs"], "Swedish prompt")
+        self.assertEqual(self.read_csv("da.csv")[0]["inputs"], "Danish prompt")
+        self.assertEqual(validate_aya_files(self.cfg)["num_samples"].tolist(), [1, 2, 2, 1])
 
 
 if __name__ == "__main__":

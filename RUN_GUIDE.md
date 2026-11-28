@@ -18,6 +18,8 @@ python scripts/prepare_aya.py --config configs/config.yaml
 
 The script writes one CSV per configured language under `data/aya_language_datasets/`. It now includes Chinese (`zh`) and Japanese (`ja`). For future languages, standard ISO 639-3 codes are mapped to ISO 639-1 automatically when `pycountry` knows the mapping; explicit aliases remain for Aya dialect codes. If a configured language has no rows in the selected Aya dataset, preparation stops and names the missing language instead of creating an empty CSV.
 
+To include Estonian, add `et` to `languages` and `et: Estonian` to `language_names`. When the primary Aya dataset has no Estonian rows, the same command supplements it from the `estonian` training subset of `CohereLabs/aya_collection_language_split` and writes `et.csv`. The export uses a seeded streaming shuffle with a 10,000-row buffer and selects up to `data.max_samples_per_language` nonempty prompts. Its source dataset, subset, split and original row IDs are saved in `et.csv`, and the preparation summary reports the source for every language. Estonian examples come from Aya Collection's translated/templated data, so report that source when comparing languages. Preparation rewrites the configured language CSVs.
+
 ## 3. Run the full experiment
 
 ```bash

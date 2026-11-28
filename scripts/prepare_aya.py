@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare per-language CSV files from CohereLabs/aya_dataset."""
+"""Prepare Aya CSVs, using Aya Collection for Estonian when needed."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,8 @@ from src.config import load_config
 # Dataset language codes (mostly ISO 639-3) -> project codes (ISO 639-1).
 # Only Standard Arabic (arb) is allowed to map to project language "ar".
 STRICT_ARABIC_CODE = "arb"
+COLLECTION_DATASET = "CohereLabs/aya_collection_language_split"
+COLLECTION_CONFIG = "estonian"
 
 # Other Arabic varieties and the Arabic macrolanguage are excluded.
 EXCLUDED_ARABIC_CODES = {
@@ -31,6 +33,8 @@ EXCLUDED_ARABIC_CODES = {
 # Arabic is deliberately excluded from this general mapping.
 AYA_CODE_TO_ISO1 = {
     "ben": "bn", "bn": "bn",
+    "ell": "el", "gre": "el", "el": "el",
+    "est": "et", "et": "et",
     "eng": "en", "en": "en",
     "spa": "es", "es": "es",
     "eus": "eu", "baq": "eu", "eu": "eu",
@@ -96,6 +100,47 @@ def _map_aya_language_code(value: object) -> str | None:
     return None
 
 
+def _load_estonian_collection(max_samples: int, seed: int) -> pd.DataFrame:
+    """Take a reproducible bounded stream sample from the Estonian training split."""
+    print(
+        f"Loading {COLLECTION_DATASET}/{COLLECTION_CONFIG} "
+        f"(train, up to {max_samples:,} valid prompts) ...",
+        flush=True,
+    )
+    dataset = load_dataset(
+        COLLECTION_DATASET, COLLECTION_CONFIG, split="train", streaming=True,
+    ).shuffle(seed=seed, buffer_size=10000)
+    records = []
+    for row in dataset:
+        missing = {"inputs", "targets", "language", "id"} - row.keys()
+        if missing:
+            raise ValueError(f"Aya Collection is missing required fields: {sorted(missing)}")
+        code = str(row["language"]).strip().lower()
+        if code not in {"est", "et"}:
+            raise ValueError(f"Unexpected language in Estonian Aya Collection subset: {code!r}")
+        text = row["inputs"]
+        if not isinstance(text, str) or not text.strip():
+            continue
+        records.append({
+            "inputs": text,
+            "targets": row["targets"],
+            "language": "Estonian",
+            "language_code": code,
+            "final_language_code": "et",
+            "source_dataset": COLLECTION_DATASET,
+            "source_config": COLLECTION_CONFIG,
+            "source_split": "train",
+            "source_id": str(row["id"]),
+        })
+        if len(records) % 500 == 0:
+            print(f"Estonian prompts selected: {len(records):,}", flush=True)
+        if len(records) >= max_samples:
+            break
+    if not records:
+        raise RuntimeError("Aya Collection contains no usable Estonian training prompts.")
+    return pd.DataFrame(records)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=str(ROOT / "configs" / "config.yaml"))
@@ -106,6 +151,8 @@ def main() -> None:
 
     cfg = load_config(args.config)
     languages = list(cfg["languages"])
+    if "est" in languages:
+        parser.error("Use 'et' for Estonian in languages and language_names.")
     language_names = cfg["language_names"]
     output_dir = Path(args.output_dir or cfg["data"]["root_dir"])
     if not output_dir.is_absolute():
@@ -161,20 +208,30 @@ def main() -> None:
 
     df = df[df["final_language_code"].isin(languages)].copy()
 
+    collection_estonian = "et" in languages and not df["final_language_code"].eq("et").any()
+    if collection_estonian:
+        estonian = _load_estonian_collection(int(cfg["data"]["max_samples_per_language"]), seed)
+        df = pd.concat([df, estonian], ignore_index=True)
+
+    missing_languages = set(languages) - set(df["final_language_code"])
+    if missing_languages:
+        raise RuntimeError(
+            f"Aya contains no rows for configured languages: {', '.join(sorted(missing_languages))}. "
+            "Check the dataset language-code mapping and availability."
+        )
+
     for lang in languages:
         language_df = df[df["final_language_code"] == lang].copy()
-        if language_df.empty:
-            raise RuntimeError(
-                f"Aya contains no rows for configured language {lang} ({language_names[lang]}). "
-                "Check the dataset language-code mapping and availability."
-            )
         language_df = language_df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
         language_df.insert(0, "sample_id", range(1, len(language_df) + 1))
         language_df.insert(2, "main_language", language_names[lang])
-        language_df = language_df[[
+        columns = [
             "sample_id", "final_language_code", "main_language", "language",
             "language_code", "inputs", "targets",
-        ]]
+        ]
+        if lang == "et" and collection_estonian:
+            columns += ["source_dataset", "source_config", "source_split", "source_id"]
+        language_df = language_df[columns]
         language_df.to_csv(output_dir / f"{lang}.csv", index=False, encoding="utf-8-sig")
         print(f"{lang:>3} | {len(language_df):>8,}")
 
@@ -183,6 +240,9 @@ def main() -> None:
             "language_code": lang,
             "language": language_names[lang],
             "num_samples": int((df["final_language_code"] == lang).sum()),
+            "source_dataset": COLLECTION_DATASET if lang == "et" and collection_estonian else args.dataset,
+            "source_config": COLLECTION_CONFIG if lang == "et" and collection_estonian else "",
+            "source_split": "train",
         }
         for lang in languages
     ])

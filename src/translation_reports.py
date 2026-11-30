@@ -235,7 +235,19 @@ def run_translation_reports(
                                    "details": f"POS report unavailable: {type(exc).__name__}: {exc}"})
 
     index_path = output_root / "translation_report_index.csv"
-    _write_index(index_path, index_rows)
+    # Running one model at a time should not erase report-index entries for
+    # models completed in earlier sessions. Replace only the selected models.
+    previous_rows: list[dict[str, str]] = []
+    if index_path.exists():
+        try:
+            with index_path.open("r", encoding="utf-8", newline="") as handle:
+                previous_rows = [
+                    row for row in csv.DictReader(handle)
+                    if str(row.get("model", "")) not in set(selected_models)
+                ]
+        except Exception as exc:
+            print(f"[WARN] Could not preserve previous translation report index ({exc}).")
+    _write_index(index_path, previous_rows + index_rows)
     return {
         "models": selected_models,
         "source_languages": sources,

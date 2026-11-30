@@ -93,7 +93,39 @@ class GPUPCACovarianceAccumulator:
         mean = self.sum_x / float(self.count)
         covariance = self.sum_xx / float(self.count) - torch.outer(mean, mean)
         covariance = (covariance + covariance.T) * 0.5
-        eigenvalues, eigenvectors = torch.linalg.eigh(covariance)
+        try:
+            eigenvalues, eigenvectors = torch.linalg.eigh(covariance)
+        except RuntimeError as gpu_exc:
+            # CUDA's symmetric eigensolver can fail on ill-conditioned covariance
+            # matrices even when the data pass itself completed. Retry the same
+            # covariance PCA on CPU in float64; this changes only the numerical
+            # backend/precision, not the PCA method or reference data.
+            print(
+                "[PCA] CUDA eigh failed; retrying covariance eigendecomposition "
+                f"on CPU in float64 ({type(gpu_exc).__name__}: {gpu_exc})",
+                flush=True,
+            )
+            mean_cpu = mean.detach().to(device="cpu", dtype=torch.float64)
+            covariance_cpu = (
+                self.sum_xx.detach().to(device="cpu", dtype=torch.float64)
+                / float(self.count)
+                - torch.outer(mean_cpu, mean_cpu)
+            )
+            covariance_cpu = (covariance_cpu + covariance_cpu.T) * 0.5
+            if not torch.isfinite(covariance_cpu).all():
+                raise RuntimeError(
+                    "PCA covariance contains NaN or infinite values; "
+                    "CPU float64 fallback cannot continue."
+                ) from gpu_exc
+            try:
+                eigenvalues_cpu, eigenvectors_cpu = torch.linalg.eigh(covariance_cpu)
+            except RuntimeError as cpu_exc:
+                raise RuntimeError(
+                    "PCA eigendecomposition failed on both CUDA and CPU float64."
+                ) from cpu_exc
+            eigenvalues = eigenvalues_cpu.to(device=self.device, dtype=torch.float32)
+            eigenvectors = eigenvectors_cpu.to(device=self.device, dtype=torch.float32)
+
         top_values = eigenvalues[-n_components:].flip(0).clamp_min_(0.0)
         top_vectors = eigenvectors[:, -n_components:].flip(dims=[1]).T.contiguous()
         return GPUPCA(

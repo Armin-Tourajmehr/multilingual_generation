@@ -604,6 +604,70 @@ def _analyze_direction(
     )
     return metadata
 
+def rebuild_translation_summaries(results_root: str | Path) -> dict[str, str]:
+    """Rebuild cumulative run/count CSVs from completed per-direction metadata.
+
+    This also recovers the mGPT summary when an older multi-model run completed
+    mGPT but crashed on a later model before writing the root-level summary.
+    Only directions with a finalized run_metadata.json are included.
+    """
+    results_root = Path(results_root)
+    results_root.mkdir(parents=True, exist_ok=True)
+    metadata_rows: list[dict[str, Any]] = []
+    for model_dir in results_root.iterdir():
+        if not model_dir.is_dir():
+            continue
+        for direction_dir in model_dir.iterdir():
+            if not direction_dir.is_dir():
+                continue
+            metadata_path = direction_dir / "run_metadata.json"
+            if not metadata_path.is_file():
+                continue
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if metadata.get("model") and metadata.get("direction"):
+                    metadata_rows.append(metadata)
+            except (OSError, ValueError, TypeError) as exc:
+                print(f"[WARN] Skipping unreadable run metadata {metadata_path}: {exc}")
+
+    summary_path = results_root / "run_summary.csv"
+    new_summary = pd.DataFrame(metadata_rows)
+    if summary_path.exists():
+        try:
+            old_summary = pd.read_csv(summary_path)
+            new_summary = pd.concat([old_summary, new_summary], ignore_index=True, sort=False)
+        except Exception as exc:
+            print(f"[WARN] Could not read existing run_summary.csv ({exc}); rebuilding from direction metadata.")
+
+    if not new_summary.empty and {"model", "direction"}.issubset(new_summary.columns):
+        new_summary = new_summary.drop_duplicates(subset=["model", "direction"], keep="last")
+        new_summary = new_summary.sort_values(["model", "direction"], kind="stable")
+    new_summary.to_csv(summary_path, index=False, encoding="utf-8-sig")
+
+    count_rows: list[dict[str, Any]] = []
+    if not new_summary.empty and {"model", "direction"}.issubset(new_summary.columns):
+        for model_name, model_rows in new_summary.groupby("model", sort=False):
+            indexed = {str(row["direction"]): row for _, row in model_rows.iterrows()}
+            en_fa = indexed.get("en_to_fa")
+            fa_en = indexed.get("fa_to_en")
+            en_fa_available = int(en_fa.get("source_partition_rows_available", 0)) if en_fa is not None else 0
+            fa_en_available = int(fa_en.get("source_partition_rows_available", 0)) if fa_en is not None else 0
+            en_fa_generated = int(en_fa.get("num_samples", 0)) if en_fa is not None else 0
+            fa_en_generated = int(fa_en.get("num_samples", 0)) if fa_en is not None else 0
+            count_rows.append({
+                "model": model_name,
+                "en_to_fa_source_rows_available": en_fa_available,
+                "en_to_fa_generated_outputs": en_fa_generated,
+                "fa_to_en_source_rows_available": fa_en_available,
+                "fa_to_en_generated_outputs": fa_en_generated,
+                "total_source_rows_available": en_fa_available + fa_en_available,
+                "total_generated_outputs": en_fa_generated + fa_en_generated,
+            })
+    counts_path = results_root / "generation_counts.csv"
+    pd.DataFrame(count_rows).to_csv(counts_path, index=False, encoding="utf-8-sig")
+    return {"run_summary": str(summary_path), "generation_counts": str(counts_path)}
+
+
 def run_translation_directions(
     cfg: dict[str, Any],
     *,
@@ -735,44 +799,24 @@ def run_translation_directions(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    summary_path = results_root / "run_summary.csv"
-    summary_df = pd.DataFrame(all_results)
-    summary_df.to_csv(summary_path, index=False, encoding="utf-8-sig")
-
-    # One row per model makes the requested total (en->fa + fa->en) explicit.
-    count_rows: list[dict[str, Any]] = []
-    for model_name, model_rows in summary_df.groupby("model", sort=False):
-        indexed = {str(row["direction"]): row for _, row in model_rows.iterrows()}
-        en_fa = indexed.get("en_to_fa")
-        fa_en = indexed.get("fa_to_en")
-        en_fa_available = int(en_fa["source_partition_rows_available"]) if en_fa is not None else 0
-        fa_en_available = int(fa_en["source_partition_rows_available"]) if fa_en is not None else 0
-        en_fa_generated = int(en_fa["num_samples"]) if en_fa is not None else 0
-        fa_en_generated = int(fa_en["num_samples"]) if fa_en is not None else 0
-        count_rows.append({
-            "model": model_name,
-            "en_to_fa_source_rows_available": en_fa_available,
-            "en_to_fa_generated_outputs": en_fa_generated,
-            "fa_to_en_source_rows_available": fa_en_available,
-            "fa_to_en_generated_outputs": fa_en_generated,
-            "total_source_rows_available": en_fa_available + fa_en_available,
-            "total_generated_outputs": en_fa_generated + fa_en_generated,
-        })
-    counts_path = results_root / "generation_counts.csv"
-    pd.DataFrame(count_rows).to_csv(counts_path, index=False, encoding="utf-8-sig")
-
+    summary_paths = rebuild_translation_summaries(results_root)
     print(f"Translation-direction results saved to: {results_root.resolve()}")
-    print(f"Run summary: {summary_path.resolve()}")
-    print(f"Generation counts: {counts_path.resolve()}")
-    for row in count_rows:
-        print(
-            f"[{row['model']}] total generated outputs: "
-            f"{row['total_generated_outputs']:,} "
-            f"(EN prompts: {row['en_to_fa_generated_outputs']:,} -> FA; "
-            f"FA prompts: {row['fa_to_en_generated_outputs']:,} -> EN)"
-        )
-    print(
-        "TOTAL generated outputs across enabled models: "
-        f"{sum(row['total_generated_outputs'] for row in count_rows):,}"
-    )
+    print(f"Run summary: {Path(summary_paths['run_summary']).resolve()}")
+    print(f"Generation counts: {Path(summary_paths['generation_counts']).resolve()}")
+    try:
+        counts = pd.read_csv(summary_paths["generation_counts"])
+        for _, row in counts.iterrows():
+            print(
+                f"[{row['model']}] total generated outputs: "
+                f"{int(row['total_generated_outputs']):,} "
+                f"(EN prompts: {int(row['en_to_fa_generated_outputs']):,} -> FA; "
+                f"FA prompts: {int(row['fa_to_en_generated_outputs']):,} -> EN)"
+            )
+        if not counts.empty:
+            print(
+                "TOTAL generated outputs across completed models: "
+                f"{int(counts['total_generated_outputs'].sum()):,}"
+            )
+    except Exception as exc:
+        print(f"[WARN] Could not display generation totals: {exc}")
     return all_results

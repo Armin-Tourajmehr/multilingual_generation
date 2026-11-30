@@ -246,26 +246,25 @@ Generated output token hidden states -> existing PCA transforms -> posterior ove
 
 The two target-language instructions are set in `translation_directions.directions` in both configuration presets. By default, every usable row in `en.csv` is used for English-to-Persian generation and every usable row in `fa.csv` is used for Persian-to-English generation. For example, 2,000 English rows plus 1,500 Persian rows result in 3,500 generated responses per enabled model. Set `translation_directions.samples_per_direction` to a positive integer, or pass `--samples-per-direction N`, only when you intentionally want a reproducible generation-only subset. This generation policy does **not** affect the all-language GMM training set. Aya reference targets, when present in the CSV, are copied into the generated-output report but are not used as generation input.
 
-Run on Kaggle from the repository root after preparing the normal Aya files:
+Run **one model per command** from the repository root after preparing the normal Aya files. The selected model runs alone, and its reports and layer-wise plots are created immediately after generation. You do not need to edit the model-enabled flags in the YAML between runs:
 
 ```bash
-python scripts/run_translation_directions.py --config configs/config.yaml
+python scripts/run_translation_model.py --config configs/config.yaml --model mgpt
+python scripts/run_translation_model.py --config configs/config.yaml --model bloom
+python scripts/run_translation_model.py --config configs/config.yaml --model qwen
+python scripts/run_translation_model.py --config configs/config.yaml --model llama3_1_8b
 ```
 
-For a B200 setup:
-
-```bash
-python scripts/run_translation_directions.py --config configs/b200_config.yaml
-```
+For B200, use `configs/b200_config.yaml` instead. Qwen3-8B and Llama 3.1 8B require sufficient GPU memory; Llama access may require accepting Meta's license and authenticating with Hugging Face.
 
 Optional overrides:
 
 ```bash
-# Run only mGPT and intentionally use 50 source prompts per direction
-python scripts/run_translation_directions.py --config configs/config.yaml --models mgpt --samples-per-direction 50
+# Use 50 source prompts in each direction for mGPT
+python scripts/run_translation_model.py --config configs/config.yaml --model mgpt --samples-per-direction 50
 
-# Force the reference spaces to be recomputed (normally existing caches are reused)
-python scripts/run_translation_directions.py --config configs/config.yaml --force-refit-pca --force-refit-gmm
+# Force only this model's PCA/GMM reference caches to be recomputed
+python scripts/run_translation_model.py --config configs/config.yaml --model mgpt --force-refit-pca --force-refit-gmm
 ```
 
 Output layout (under the configured `outputs.root_dir`):
@@ -461,7 +460,7 @@ python scripts/run_experiment.py --config configs/config.yaml --force-refit-pca 
 
 ## Bidirectional English/Persian generation
 
-Run `python scripts/run_translation_directions.py --config configs/config.yaml` to generate responses for every usable row in `en.csv` and `fa.csv`. English prompts receive a Persian-answer instruction; Persian prompts receive an English-answer instruction. The default is all available source rows, not a 200-row sample. With 2,000 English and 1,500 Persian source rows, each enabled model produces 3,500 responses.
+Run `python scripts/run_translation_model.py --config configs/config.yaml --model mgpt` to execute one model in isolation. Replace `mgpt` with `bloom`, `qwen`, or `llama3_1_8b` when you are ready for another model. English prompts receive a Persian-answer instruction; Persian prompts receive an English-answer instruction. The default is all available source rows, not a 200-row sample. With 2,000 English and 1,500 Persian source rows, each model produces 3,500 responses. Each run creates that model's plots before exiting.
 
 The generation source-row policy does not change the existing reference space: Wikipedia PCA remains unchanged, and Aya GMM remains fitted across all configured languages using the existing `data.max_samples_per_language` sampling cap. Set `translation_directions.samples_per_direction` to a positive integer, or pass `--samples-per-direction N`, only to request an explicit generation-only subset. Counts are written to `outputs/translation_directions/generation_counts.csv`.
 
@@ -488,10 +487,16 @@ The report suite reuses the repository's original plotting and aggregation funct
 
 The EN/FA-specific reports are saved under `outputs/translation_directions/<model>/figures/`. Their underlying token-level files are saved under `outputs/translation_directions/<model>/standard_analysis/` in the same partitioned layout used by the original reports. The shared GMM Spectral Embedding is saved under `outputs/translation_directions/<model>/manifold/`.
 
-The report suite runs automatically after generation and model cleanup. To regenerate it without loading the models or rerunning generation:
+The single-model runner creates both the original report suite and the detailed layer-wise translation plots immediately after generation. To recreate plots for an already completed model without loading the model or rerunning generation (for example, to recover mGPT plots after another model failed), run:
 
 ```bash
-python scripts/plot_translation_directions.py --config configs/config.yaml
+python scripts/plot_translation_directions.py --config configs/config.yaml --models mgpt
 ```
 
-The same command works with `configs/b200_config.yaml` for B200 outputs. When `lexical_analysis.deferred: true`, `run_translation_directions.py` automatically annotates the two generated output partitions on CPU after releasing the language model, then creates the POS report. To deliberately defer that step, pass `--skip-pos-annotation`; later run `python scripts/annotate_translation_outputs.py --config configs/b200_config.yaml` and rerun the plotting command. The original analysis scripts and the experimental `src/translation_plots.py` module are retained in the repository; the translation runner's default plotting path is `src/translation_reports.py`, which deliberately reuses the original report functions rather than producing a separate set of all-language direction plots.
+After multiple models have completed, build the combined summary tables and cross-model comparisons by naming all completed models:
+
+```bash
+python scripts/plot_translation_directions.py --config configs/config.yaml --models mgpt bloom qwen llama3_1_8b
+```
+
+Detailed translation plots are under `outputs/translation_directions/translation_plots/<model>/`; the original reports are under `outputs/translation_directions/<model>/figures/`. The same commands work with `configs/b200_config.yaml`. Deferred POS annotation is attempted after the selected model is released from GPU; if a required Stanza resource is unavailable, the POS report is skipped while the other reports remain available.

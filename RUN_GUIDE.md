@@ -82,28 +82,29 @@ By default, generation uses **every usable row in the prepared `en.csv` and `fa.
 
 This generation input policy is deliberately separate from the reference-space fit: Wikipedia PCA is unchanged, and Aya GMM still uses the original configured all-language sampling policy (`data.max_samples_per_language`, currently 2,000 per language). Thus reading every English/Persian row for generation does not increase or alter the GMM fitting data.
 
-```bash
-python scripts/run_translation_directions.py --config configs/config.yaml
-```
-
-For B200, replace the config path with `configs/b200_config.yaml`. Direction-level CSV summaries are written to `outputs/translation_directions/<model>/<direction>/`. Standard-layout Parquet partitions for only `en` and `fa` live under `<model>/standard_analysis/`; each token row carries posterior columns for all 20 configured GMM candidate languages.
-
-## Plotting the English/Persian translation experiment
-
-After generation and GPU-model cleanup, the runner automatically produces the **original repository report suite** for only the two source partitions used by this experiment: `en` and `fa`. The GMM posterior candidates remain all configured languages, but no other language is treated as an input/generation direction.
-
-The reused reports are: paired prompt/continuation language affinity (two pages, `en` and `fa`); prompt/generated NMI; prompt/generated language-confusion matrices (two source rows against all GMM candidate columns); prompt/generated token posterior likelihood ratios; Aya-text-only prompt confusion for chat-template models; and POS-conditioned generated-token likelihood ratios when POS annotations are available. The shared GMM-centroid Spectral Embedding is also retained because it describes the unchanged all-language reference space, not additional translation directions.
-
-The reports are stored in `outputs/translation_directions/<model>/figures/`. Recreate them without rerunning generation:
+Run **one model per command**. This is the recommended workflow: when one model finishes, its reports and layer-wise plots are created immediately. A later model failure cannot interrupt or erase the finished model's plots or summaries. The selected model is enabled in memory, so you do not need to edit `configs/config.yaml` between runs.
 
 ```bash
-python scripts/plot_translation_directions.py --config configs/config.yaml
+python scripts/run_translation_model.py --config configs/config.yaml --model mgpt
+python scripts/run_translation_model.py --config configs/config.yaml --model bloom
+python scripts/run_translation_model.py --config configs/config.yaml --model qwen
+python scripts/run_translation_model.py --config configs/config.yaml --model llama3_1_8b
 ```
 
-For B200:
+Use the config that matches your GPU/runtime, for example `configs/b200_config.yaml` when running on B200. Qwen3-8B and Llama 3.1 8B need more GPU memory; Llama access may also require accepting Meta's license and authenticating with Hugging Face.
+
+Each command runs only the named model, performs both EN→FA and FA→EN directions, then creates the original report suite and the detailed layer-wise translation plots. Direction-level CSV summaries are written to `outputs/translation_directions/<model>/<direction>/`; Parquet partitions are under `<model>/standard_analysis/`. PCA/GMM and generated outputs remain model-specific. Running another model does not overwrite the previous model's folders. `run_summary.csv`, `generation_counts.csv`, and `translation_report_index.csv` preserve entries from models completed in earlier runs.
+
+To regenerate plots for an already completed model without loading the model or rerunning generation, use:
 
 ```bash
-python scripts/plot_translation_directions.py --config configs/b200_config.yaml
+python scripts/plot_translation_directions.py --config configs/config.yaml --models mgpt
 ```
 
-With `configs/b200_config.yaml`, POS tagging is configured as deferred during generation; the runner annotates the two output partitions on CPU after releasing the GPU model, using the requested target language, before plotting. Pass `--skip-pos-annotation` to defer it intentionally. In that case run `python scripts/annotate_translation_outputs.py --config configs/b200_config.yaml`, then rerun the plotting command. If the required Stanza resource is unavailable, the POS report is marked as skipped in `translation_report_index.csv`.
+After running several models, create/update the combined summaries and cross-model figures with one plotting command:
+
+```bash
+python scripts/plot_translation_directions.py --config configs/config.yaml --models mgpt bloom qwen llama3_1_8b
+```
+
+The detailed plots are saved under `outputs/translation_directions/translation_plots/<model>/`; the original report suite is saved under `outputs/translation_directions/<model>/figures/`. The same commands accept `configs/b200_config.yaml` when using that preset. Deferred POS annotation is attempted after each selected model is released from GPU; if a Stanza resource is unavailable, the POS report is skipped while the other plots are still produced.

@@ -38,11 +38,8 @@ class StanzaTagger:
 
         kwargs = {
             "lang": language,
-            "processors": {
-                "tokenize": "default",
-                "pos": "default",
-            },
-            "package": None,
+            "processors": "tokenize,pos",
+            "package": "default",
             "dir": str(self._model_dir),
             "use_gpu": False,
             "verbose": False,

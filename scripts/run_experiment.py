@@ -78,6 +78,10 @@ def main() -> None:
         help="Recompute Aya GMMs even when a matching saved fit exists.",
     )
     parser.add_argument(
+        "--replay-saved-outputs", action="store_true",
+        help="Rescore original saved prompt/continuation IDs, including stable log probabilities, without generating new text.",
+    )
+    parser.add_argument(
         "--smoke-test",
         action="store_true",
         help="Run all configured smoke models with 2 Aya samples x 20 languages (40 max/model) in outputs/smoke_test; model errors are logged and the next model is attempted.",
@@ -112,6 +116,7 @@ def main() -> None:
         pca_path=pca_path or cfg["runtime"].get("pca_data_path"),
         force_refit_pca=args.force_refit_pca,
         force_refit_gmm=args.force_refit_gmm,
+        replay_saved_outputs=args.replay_saved_outputs,
     )
 
 

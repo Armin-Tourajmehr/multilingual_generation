@@ -24,8 +24,8 @@ class GPULanguageGMM:
         return int(self.means.shape[-1])
 
     @torch.inference_mode()
-    def posterior(self, X: torch.Tensor) -> torch.Tensor:
-        """Compute P(language | representation) with diagonal Gaussian likelihoods."""
+    def log_posterior(self, X: torch.Tensor) -> torch.Tensor:
+        """Keep normalized language scores finite even when probabilities underflow."""
         if X.ndim != 2:
             raise ValueError(f"Expected X with shape [N, K], got {tuple(X.shape)}")
         if X.shape[1] != self.pca_dim:
@@ -46,7 +46,12 @@ class GPULanguageGMM:
             + self.pca_dim * 1.8378770664093453
         )
         log_posterior = log_likelihood + torch.log(priors)[None, :]
-        return torch.softmax(log_posterior, dim=1)
+        return torch.log_softmax(log_posterior, dim=1)
+
+    @torch.inference_mode()
+    def posterior(self, X: torch.Tensor) -> torch.Tensor:
+        """Compute P(language | representation) with diagonal Gaussian likelihoods."""
+        return self.log_posterior(X).exp()
 
 
 def init_gmm_stats(n_layers: int, n_languages: int, pca_dim: int, device: torch.device):

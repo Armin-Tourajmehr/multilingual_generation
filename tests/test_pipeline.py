@@ -109,7 +109,7 @@ class PipelineTests(unittest.TestCase):
         by_text = {fixture[0]: fixture[2] for fixture in self.fixtures.values()}
         return [by_text[text] for text in texts]
 
-    def run_analysis(self, cfg=None, directory="results"):
+    def run_analysis(self, cfg=None, directory="results", *, replay_saved_outputs=False):
         cfg = cfg or self.cfg
         path = self.root / directory
         with mock.patch.object(pipeline, "iter_aya_batches", side_effect=self.batches), \
@@ -118,7 +118,9 @@ class PipelineTests(unittest.TestCase):
                 mock.patch.object(pipeline, "align_generated_token_offsets", side_effect=self.offsets), \
                 mock.patch.object(pipeline, "StanzaTagger", FakeTagger), \
                 mock.patch.object(pipeline.gc, "collect") as collect:
-            self.analysis_stats = pipeline._analyze_model(cfg, self.loaded, self.pcas, self.gmms, path)
+            self.analysis_stats = pipeline._analyze_model(
+                cfg, self.loaded, self.pcas, self.gmms, path, replay_saved_outputs=replay_saved_outputs,
+            )
         return path, collect.call_count
 
     def expected_rows(self, lexical_enabled=False, status="disabled"):
@@ -163,12 +165,17 @@ class PipelineTests(unittest.TestCase):
                 for field in expected.schema
             ]))
         actual = pq.read_table(path)
+        log_columns = [name for name in actual.column_names if name.startswith("logP_")]
+        for name in log_columns:
+            np.testing.assert_allclose(np.exp(actual[name].to_numpy()), actual[name[3:]].to_numpy(), rtol=1e-5, atol=1e-7)
+            self.assertTrue(np.isfinite(actual[name].to_numpy()).all())
+        actual = actual.drop(log_columns)
         self.assertTrue(actual.schema.equals(expected.schema, check_metadata=False))
         self.assertEqual(actual.column_names, expected.column_names)
         for actual_row, expected_row in zip(actual.to_pylist(), rows):
             for key, value in expected_row.items():
                 if isinstance(value, float):
-                    self.assertAlmostEqual(actual_row[key], value, places=7)
+                    np.testing.assert_allclose(actual_row[key], value, rtol=1e-6, atol=1e-7)
                 else:
                     self.assertEqual(actual_row[key], value)
         self.assertEqual(actual.num_rows, len(rows))
@@ -184,6 +191,31 @@ class PipelineTests(unittest.TestCase):
                    for sid, prompt in zip([101, 102, 103], ["first", "empty", "last"])]
         self.assert_parquet_matches(path / "generated_outputs/en.parquet", outputs)
         self.assertEqual(collections, 0)
+
+    def test_saved_replay_keeps_original_generation_and_adds_finite_log_scores(self):
+        path, _ = self.run_analysis()
+        generated = path / "generated_outputs/en.parquet"
+        original = generated.read_bytes()
+        consumed = pq.read_table(path / "token_posteriors/en.parquet")
+        with mock.patch.object(self, "generate", side_effect=AssertionError("Replay must not generate")):
+            self.run_analysis(replay_saved_outputs=True)
+        self.assertEqual(generated.read_bytes(), original)
+        self.assertTrue(pq.read_table(path / "token_posteriors/en.parquet").equals(consumed))
+        for directory in ("prompt_token_posteriors", "token_posteriors", "preceding_token_posteriors"):
+            table = pq.read_table(path / directory / "en.parquet")
+            self.assertTrue(np.isfinite(table["logP_en"].to_numpy()).all())
+
+    def test_saved_replay_rejects_changed_inputs_before_rewriting_scores(self):
+        path, _ = self.run_analysis()
+        token_path = path / "token_posteriors/en.parquet"
+        original = token_path.read_bytes()
+        generated = path / "generated_outputs/en.parquet"
+        table = pq.read_table(generated)
+        table = table.set_column(table.schema.get_field_index("prompt"), "prompt", pa.array(["changed"] * len(table)))
+        pq.write_table(table, generated)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self.run_analysis(replay_saved_outputs=True)
+        self.assertEqual(token_path.read_bytes(), original)
 
     def test_original_token_positions_keep_invisible_ids_and_exclude_special_ids(self):
         path, _ = self.run_analysis()
@@ -305,6 +337,7 @@ class PipelineTests(unittest.TestCase):
         path, _ = self.run_analysis(cfg)
         tokens, _ = self.expected_rows(lexical_enabled=True)
         self.assert_parquet_matches(path / "token_posteriors/en.parquet", tokens, posterior_type=pa.float32())
+        tokens = pq.read_table(path / "token_posteriors/en.parquet").to_pylist()
         summary = pd.read_csv(path / "lexical_analysis/pos_posterior_summary/en.csv")
         for row in summary.itertuples(index=False):
             selected = [token for token in tokens if token["layer"] == row.layer and token["upos"] == row.upos

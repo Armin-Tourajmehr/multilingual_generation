@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any, Iterator
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from .affinity import _partition_batches, _posterior_matrix, _score_columns
 from .config import load_config
@@ -80,6 +82,7 @@ def iter_token_batches(
     layers: frozenset[int] | None = None,
     extra_columns: tuple[str, ...] = (),
     batch_size: int = 65536,
+    include_log_scores: bool = False,
 ) -> Iterator[tuple[int, np.ndarray, np.ndarray, pa.RecordBatch]]:
     """Stream projected scores and require complete source coverage at the selected layers."""
     score_columns = _score_columns(candidates, batch_size)
@@ -91,11 +94,27 @@ def iter_token_batches(
 
     expected = layers
     selected = sorted(layers) if layers is not None else None
+    warned_legacy = False
     for source_index, (language, path) in enumerate(zip(candidates, paths)):
+        fields = extra_columns
+        if include_log_scores:
+            with pq.ParquetFile(path) as source:
+                present = {name for name in source.schema_arrow.names if name.startswith("logP_")}
+            expected_logs = {f"logP_{candidate}" for candidate in candidates}
+            if present and present != expected_logs:
+                raise ValueError(f"{path} has an incomplete or different log-probability candidate pool")
+            if present:
+                fields = (*fields, *(f"logP_{candidate}" for candidate in candidates))
+            elif not warned_legacy:
+                warnings.warn(
+                    f"{path} has no logP_* scores. Zero/zero ratios remain undefined. "
+                    "Replay saved outputs to recover stable log scores.", RuntimeWarning,
+                )
+                warned_legacy = True
         observed = set()
         for batch in _partition_batches(
             path, model, language, score_columns, batch_size,
-            continuation=False, extra_columns=extra_columns,
+            continuation=False, extra_columns=fields,
         ):
             layer_ids = batch.column("layer").to_numpy()
             keep = layer_ids > 0 if selected is None else np.isin(layer_ids, selected)
@@ -126,6 +145,21 @@ def posterior_ratios(scores: np.ndarray, source_index: int) -> np.ndarray:
     np.abs(foreign, out=foreign)  # Treat either floating-point zero as a positive zero denominator.
     with np.errstate(divide="ignore", invalid="ignore", over="ignore", under="ignore"):
         return np.divide(scores[:, source_index, None], foreign, dtype=np.float64)
+
+
+def token_log_ratios(scores: np.ndarray, source_index: int, batch: pa.RecordBatch, candidates: list[str]) -> np.ndarray:
+    """Use saved log probabilities, retaining legacy undefined values when logs are absent."""
+    names = [f"logP_{candidate}" for candidate in candidates]
+    if all(name in batch.schema.names for name in names):
+        logs = np.column_stack([batch.column(name).to_numpy() for name in names]).astype(np.float64)
+        if not np.isfinite(logs).all() or np.any(logs > 1e-5):
+            raise ValueError("logP_* columns must contain finite, non-positive log probabilities")
+        if not np.allclose(np.exp(logs), scores, rtol=1e-4, atol=1e-7):
+            raise ValueError("logP_* columns do not match the saved P_* probabilities")
+        foreign = np.concatenate((logs[:, :source_index], logs[:, source_index + 1:]), axis=1)
+        return logs[:, source_index, None] - foreign
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.log(posterior_ratios(scores, source_index))
 
 
 @contextmanager

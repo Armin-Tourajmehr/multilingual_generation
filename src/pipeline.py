@@ -1002,6 +1002,8 @@ def _batch_posteriors(
     sequence_positions: list[int],
     posterior_batch_size: int,
     n_languages: int,
+    *,
+    log_probabilities: bool = False,
 ) -> np.ndarray:
     """Gather token vectors in batches and copy all layer posteriors to CPU once."""
     n_layers = min(len(hidden_states), len(pcas), len(gmms))
@@ -1014,8 +1016,9 @@ def _batch_posteriors(
     for layer in range(n_layers):
         vectors = hidden_states[layer][sample_index, sequence_index]
         projected = pcas[layer].transform(vectors)
+        score = gmms[layer].log_posterior if log_probabilities else gmms[layer].posterior
         parts = [
-            gmms[layer].posterior(projected[start:start + posterior_batch_size])
+            score(projected[start:start + posterior_batch_size])
             for start in range(0, len(sample_indices), posterior_batch_size)
         ]
         layer_posteriors.append(torch.cat(parts, dim=0))
@@ -1030,6 +1033,7 @@ def _state_posterior_table(
     posteriors: np.ndarray,
     posterior_columns: list[str],
     contexts: list[tuple[str, int, int]] | None = None,
+    log_posteriors: np.ndarray | None = None,
 ) -> pa.Table:
     """Build one batch of a prompt or predecessor view from shared scores."""
     sample_indices, positions, token_ids, score_rows = zip(*rows) if rows else ((), (), (), ())
@@ -1053,6 +1057,9 @@ def _state_posterior_table(
         table = metadata.append_column("layer", pa.array([layer] * len(rows), type=pa.int64()))
         for index, column in enumerate(posterior_columns):
             table = table.append_column(column, pa.array(values[:, index], type=pa.float32()))
+            if log_posteriors is not None:
+                logs = log_posteriors[layer, indices, index] if rows else []
+                table = table.append_column(f"log{column}", pa.array(logs, type=pa.float32()))
         return table
 
     if not rows:
@@ -1078,12 +1085,42 @@ def _measure_phase(performance: dict[str, Any] | None, phase: str, device: torch
         performance["phase_seconds"][phase] = perf_counter() - started
 
 
+def _saved_generation(cfg: dict[str, Any], model: str, language: str, path: Path, batch_size: int) -> dict:
+    """Validate saved samples against the selected Aya inputs before rewriting scores."""
+    expected = {}
+    for chunk in iter_aya_batches(cfg, language, batch_size):
+        for sample, prompt in zip(chunk[cfg["data"]["sample_id_column"]], chunk[cfg["data"]["input_column"]]):
+            expected[type(sample), sample] = prompt
+    if not expected and not path.exists():
+        return {}
+    columns = ["model", "input_language", "sample_id", "prompt", "generated_text",
+               "prompt_token_ids", "generated_token_ids"]
+    with pq.ParquetFile(path) as source:
+        records = source.read(columns=columns).to_pylist()
+    saved = {}
+    for row in records:
+        key = (type(row["sample_id"]), row["sample_id"])
+        if key in saved or row["model"] != model or row["input_language"] != language:
+            raise ValueError(f"{path} has duplicate sample IDs or incorrect model/language labels")
+        if not isinstance(row["generated_text"], str):
+            raise ValueError(f"{path} must contain saved continuation text")
+        for column in ("prompt_token_ids", "generated_token_ids"):
+            if not isinstance(row[column], list) or any(type(value) is not int for value in row[column]):
+                raise ValueError(f"{path} must contain original integer token ID lists")
+        saved[key] = row
+    if set(saved) != set(expected) or any(saved[key]["prompt"] != prompt for key, prompt in expected.items()):
+        raise ValueError(f"{path} does not match the selected Aya samples. Use the original run config and data.")
+    return saved
+
+
 def _analyze_model(
     cfg: dict[str, Any],
     loaded: LoadedModel,
     pcas: list[GPUPCA],
     gmms: list[GPULanguageGMM],
     result_dir: Path,
+    *,
+    replay_saved_outputs: bool = False,
 ):
     """Score prompt, predecessor, and post-emission states from one ID replay."""
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -1118,9 +1155,12 @@ def _analyze_model(
     tagger = StanzaTagger(lexical_cfg) if lexical_enabled and not lexical_deferred else None
 
     try:
-        print(f"[{loaded.name}] Aya pass 2/2: generation + token posterior/POS analysis")
+        mode = "saved-ID replay" if replay_saved_outputs else "generation"
+        print(f"[{loaded.name}] Aya pass 2/2: {mode} + token posterior/POS analysis")
 
         for language in languages:
+            outputs_path = result_dir / "generated_outputs" / f"{language}.parquet"
+            saved = _saved_generation(cfg, loaded.name, language, outputs_path, batch_size) if replay_saved_outputs else None
             # Keep only small aggregates in memory; all token rows are streamed to Parquet.
             pos_buckets: dict[tuple[int, str, str], dict[str, Any]] = {}
             prompt_writer = prompt_writers[language] = PartitionWriter(
@@ -1144,9 +1184,15 @@ def _analyze_model(
                 prompts = chunk[cfg["data"]["input_column"]].tolist()
                 sample_ids = chunk[cfg["data"]["sample_id_column"]].tolist()
 
-                generated_ids, generated_texts, _, prompt_token_ids = generate_batch(
-                    loaded, prompts, gen_cfg, cfg["runtime"]
-                )
+                if saved is None:
+                    generated_ids, generated_texts, _, prompt_token_ids = generate_batch(
+                        loaded, prompts, gen_cfg, cfg["runtime"]
+                    )
+                else:
+                    records = [saved[type(sample), sample] for sample in sample_ids]
+                    generated_ids = [row["generated_token_ids"] for row in records]
+                    generated_texts = [row["generated_text"] for row in records]
+                    prompt_token_ids = [row["prompt_token_ids"] for row in records]
                 counts[language] += len(sample_ids)
                 generated_token_count += sum(len(ids) for ids in generated_ids)
                 output_table = _columnar_table({
@@ -1165,7 +1211,8 @@ def _analyze_model(
                 sample_id_array = output_table["sample_id"]
                 sample_id_type = sample_id_array.type
                 outputs_path = result_dir / "generated_outputs" / f"{language}.parquet"
-                output_writers.setdefault(language, PartitionWriter(outputs_path)).write_table(output_table)
+                if saved is None:
+                    output_writers.setdefault(language, PartitionWriter(outputs_path)).write_table(output_table)
 
                 hidden_states, left_padding = replay_prompt_and_continuation(
                     loaded, prompt_token_ids, generated_ids, cfg["runtime"]
@@ -1251,22 +1298,26 @@ def _analyze_model(
                                 i, target, ref["token_id"], score_row(i, pad + len(prompt_ids) + target - 1)
                             ))
                             preceding_contexts.append(context)
-                all_posteriors = _batch_posteriors(
+                all_log_posteriors = _batch_posteriors(
                     hidden_states, pcas, gmms,
                     [sample for sample, _ in score_positions],
                     [pos for _, pos in score_positions],
                     posterior_batch_size, len(languages),
+                    log_probabilities=True,
                 )
+                all_posteriors = np.exp(all_log_posteriors)
                 del hidden_states
                 n_layers = len(all_posteriors)
                 if prompt_rows and n_layers:
                     prompt_writer.write_table(_state_posterior_table(
-                        loaded.name, language, sample_id_array, prompt_rows, all_posteriors, posterior_columns
+                        loaded.name, language, sample_id_array, prompt_rows, all_posteriors, posterior_columns,
+                        log_posteriors=all_log_posteriors,
                     ))
                 if preceding_writer is not None and preceding_rows and n_layers:
                     preceding_writer.write_table(_state_posterior_table(
                         loaded.name, language, sample_id_array, preceding_rows, all_posteriors,
                         posterior_columns, preceding_contexts,
+                        log_posteriors=all_log_posteriors,
                     ))
                 # These Arrow arrays are built once and reused by every layer table.
                 metadata_table = None
@@ -1297,6 +1348,9 @@ def _analyze_model(
                         table = metadata_table.append_column("layer", pa.array([layer] * n_tokens))
                         for index, column in enumerate(posterior_columns):
                             table = table.append_column(column, pa.array(values[:, index], type=pa.float32()))
+                            table = table.append_column(
+                                f"log{column}", pa.array(all_log_posteriors[layer, :n_tokens, index], type=pa.float32())
+                            )
                         token_tables.append(table)
 
                     # Accumulate in float64, matching the previous Python float sums.
@@ -1331,7 +1385,7 @@ def _analyze_model(
                 if sentence_tables:
                     sentence_path = result_dir / "sentence_level_posteriors" / f"{language}.parquet"
                     sentence_writers.setdefault(language, PartitionWriter(sentence_path)).write_table(pa.concat_tables(sentence_tables))
-                del per_sample_refs, flat_refs, all_posteriors
+                del per_sample_refs, flat_refs, all_posteriors, all_log_posteriors
                 batches_processed += 1
                 if gc_interval and batches_processed % gc_interval == 0:
                     gc.collect()
@@ -1341,6 +1395,7 @@ def _analyze_model(
                     writer.write_table(_state_posterior_table(
                         loaded.name, language, pa.array([], type=sample_id_type), [],
                         np.empty((0, 0, len(posterior_columns)), dtype=np.float32), posterior_columns, contexts,
+                        log_posteriors=np.empty((0, 0, len(posterior_columns)), dtype=np.float32),
                     ), allow_empty=True)
             if language not in token_writers:
                 # Keep an older continuation file from being paired with the new prompt scores.
@@ -1404,6 +1459,7 @@ def run(
     pca_path: str | Path | None = None,
     force_refit_pca: bool = False,
     force_refit_gmm: bool = False,
+    replay_saved_outputs: bool = False,
 ) -> None:
     repo_root = Path(cfg.get("_repo_root", Path.cwd()))
     output_root = Path(cfg["outputs"]["root_dir"])
@@ -1502,7 +1558,9 @@ def run(
                     )
                     print(f"[{loaded.name}] WARNING: Spectral Embedding failed: {exc}")
             with _measure_phase(performance, "analysis", loaded.device):
-                analysis_counts = _analyze_model(model_cfg, loaded, pcas, gmms, result_dir)
+                analysis_counts = _analyze_model(
+                    model_cfg, loaded, pcas, gmms, result_dir, replay_saved_outputs=replay_saved_outputs,
+                )
             if performance is not None:
                 performance.update(analysis_counts)
                 performance["elapsed_seconds"] = perf_counter() - model_started

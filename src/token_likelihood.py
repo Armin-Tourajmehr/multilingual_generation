@@ -13,7 +13,7 @@ from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.ticker import MaxNLocator, PercentFormatter, StrMethodFormatter
 import numpy as np
 
-from .token_reports import atomic_report_path, iter_token_batches, posterior_ratios
+from .token_reports import atomic_report_path, iter_token_batches, token_log_ratios
 
 
 HISTOGRAM_EDGES = np.arange(21, dtype=np.float64) / 20
@@ -37,11 +37,15 @@ class RatioCounts:
         return self.defined + self.undefined
 
     def add(self, ratios: np.ndarray) -> None:
-        self.below_one += int(np.count_nonzero(ratios < 1))
-        self.equal_one += int(np.count_nonzero(ratios == 1))
-        self.above_one += int(np.count_nonzero(ratios > 1))
-        self.undefined += int(np.count_nonzero(np.isnan(ratios)))
-        self.infinite += int(np.count_nonzero(np.isposinf(ratios)))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            self.add_log_ratios(np.log(ratios))
+
+    def add_log_ratios(self, log_ratios: np.ndarray) -> None:
+        self.below_one += int(np.count_nonzero(log_ratios < 0))
+        self.equal_one += int(np.count_nonzero(log_ratios == 0))
+        self.above_one += int(np.count_nonzero(log_ratios > 0))
+        self.undefined += int(np.count_nonzero(np.isnan(log_ratios)))
+        self.infinite += int(np.count_nonzero(np.isposinf(log_ratios)))
 
 
 @dataclass(frozen=True)
@@ -64,13 +68,13 @@ def summarize_token_likelihood_ratios(
         raise ValueError("Token ratios require at least two candidate languages.")
     counts: dict[int, RatioCounts] = {}
     histogram = np.zeros(len(HISTOGRAM_EDGES) - 1, dtype=np.int64)
-    for source_index, layer_ids, scores, _ in iter_token_batches(
-        model_dir, model=model, candidates=candidates, phase=phase, layers=layers,
+    for source_index, layer_ids, scores, batch in iter_token_batches(
+        model_dir, model=model, candidates=candidates, phase=phase, layers=layers, include_log_scores=True,
     ):
-        ratios = posterior_ratios(scores, source_index)
+        ratios = token_log_ratios(scores, source_index, batch, candidates)
         for layer in np.unique(layer_ids):
-            counts.setdefault(int(layer), RatioCounts()).add(ratios[layer_ids == layer])
-        histogram += np.histogram(ratios[ratios < 1], bins=HISTOGRAM_EDGES)[0]
+            counts.setdefault(int(layer), RatioCounts()).add_log_ratios(ratios[layer_ids == layer])
+        histogram += np.histogram(np.exp(ratios[ratios < 0]), bins=HISTOGRAM_EDGES)[0]
     if not counts:
         raise ValueError(f"[{model}/{phase}] No token scores matched the selected transformer layers.")
     return TokenLikelihoodSummary(phase, dict(sorted(counts.items())), histogram)
@@ -138,7 +142,7 @@ def _draw_ratio_page(fig, model: str, summary: TokenLikelihoodSummary, language_
         fontsize=9, color="#394351",
     )
     fig.text(
-        left, 0.060, "Positive / zero counts above 1. Zero / zero is undefined and excluded from layer percentages.",
+        left, 0.060, "Saved log probabilities are preferred. Legacy zero / zero is undefined and excluded from layer percentages.",
         fontsize=9, color="#394351",
     )
     state_note = (

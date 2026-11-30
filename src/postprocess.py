@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import csv
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from multiprocessing import get_context
 import os
@@ -20,6 +21,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .lexical import StanzaTagger, align_pos_to_token
+from .token_alignment import align_generated_token_offsets
 
 
 ANNOTATION_COLUMNS = (
@@ -40,6 +42,7 @@ class AnnotationResult:
     token_path: Path
     summary_path: Path | None
     status: str = "annotated"
+    status_counts: dict[str, int] = field(default_factory=dict)
 
 
 def _temporary_sibling(path: Path, suffix: str = ".tmp") -> Path:
@@ -136,6 +139,21 @@ def _write_summary(
                 })
 
 
+def _generated_offsets(path: Path, tokenizer, batch_size: int) -> dict:
+    offsets = {}
+    with pq.ParquetFile(path) as source:
+        for batch in source.iter_batches(
+            batch_size=min(batch_size, 128), columns=["sample_id", "generated_text", "generated_token_ids"],
+        ):
+            records = batch.to_pydict()
+            spans = align_generated_token_offsets(
+                tokenizer, records["generated_token_ids"], records["generated_text"],
+            )
+            for sample, ids, sample_spans in zip(records["sample_id"], records["generated_token_ids"], spans):
+                offsets[sample] = ids, sample_spans
+    return offsets
+
+
 def annotate_token_file(
     token_path: str | Path,
     generated_path: str | Path,
@@ -148,6 +166,8 @@ def annotate_token_file(
     batch_size: int = 65536,
     tagger_factory: Callable[[dict[str, Any]], Any] | None = None,
     progress: Callable[[str], None] | None = None,
+    tokenizer=None,
+    allow_unavailable: bool = False,
 ) -> AnnotationResult:
     """Replace only POS fields after a complete, successful streamed annotation.
 
@@ -173,9 +193,12 @@ def annotate_token_file(
     aligned_spans: dict[tuple[Any, int, int], dict[str, Any]] = {}
     buckets: dict[tuple[int, str, str], dict[str, Any]] = {}
     posterior_columns = [f"P_{candidate}" for candidate in languages]
+    status_counts = Counter()
     try:
         schema = source.schema_arrow
         required = {"sample_id", "char_start", "char_end", *ANNOTATION_COLUMNS}
+        if tokenizer is not None:
+            required.update(("sequence_position", "token_id"))
         if summary_path is not None:
             required.update(["layer", *posterior_columns])
         missing = required.difference(schema.names)
@@ -186,6 +209,7 @@ def annotate_token_file(
             progress(f"[{model}/{language}] Starting POS annotation of {total_rows:,} token rows.")
             next_progress = monotonic() + 10
         texts = _generated_texts(generated_path, batch_size) if total_rows else {}
+        repaired_offsets = _generated_offsets(generated_path, tokenizer, batch_size) if tokenizer is not None and total_rows else {}
         token_temp = _temporary_sibling(token_path)
         writer = pq.ParquetWriter(token_temp, schema, compression="zstd")
         factory = tagger_factory if tagger_factory is not None else StanzaTagger
@@ -194,6 +218,14 @@ def annotate_token_file(
             sample_ids = batch.column(schema.get_field_index("sample_id")).to_pylist()
             starts = batch.column(schema.get_field_index("char_start")).to_pylist()
             ends = batch.column(schema.get_field_index("char_end")).to_pylist()
+            if tokenizer is not None:
+                for i, (sample, position, token_id) in enumerate(zip(
+                    sample_ids, batch.column("sequence_position").to_pylist(), batch.column("token_id").to_pylist(),
+                )):
+                    ids, spans = repaired_offsets[sample]
+                    if position is None or not 0 <= position < len(ids) or ids[position] != token_id:
+                        raise ValueError("Saved token rows do not match the original generated token IDs")
+                    starts[i], ends[i] = spans[position]
             replacements: dict[str, list[Any]] = {name: [] for name in ANNOTATION_COLUMNS}
             if summary_path is not None:
                 layers = batch.column(schema.get_field_index("layer")).to_pylist()
@@ -217,6 +249,12 @@ def annotate_token_file(
                         if tagger is None:
                             tagger = factory(dict(lexical_config))
                         tagged_samples[sample_id] = tagger.tag_text(text, language)
+                        if tagged_samples[sample_id][1] in {"unavailable", "error"} and not allow_unavailable:
+                            raise RuntimeError(
+                                f"POS tagging failed for {model}/{language}, sample {sample_id!r}. "
+                                "Check the Stanza warning and resources. The original partition was preserved. "
+                                "Use --allow-unavailable-pos to explicitly keep unavailable tags."
+                            )
                     else:
                         tagged_samples[sample_id] = ([], "empty")
                 key = (sample_id, int(start), int(end))
@@ -238,6 +276,14 @@ def annotate_token_file(
             for name in ANNOTATION_COLUMNS:
                 index = schema.get_field_index(name)
                 updated = updated.set_column(index, schema.field(index), pa.array(replacements[name], type=schema.field(index).type))
+            if tokenizer is not None:
+                metadata = {"char_start": starts, "char_end": ends}
+                if "token" in schema.names:
+                    metadata["token"] = [texts[sample][start:end] for sample, start, end in zip(sample_ids, starts, ends)]
+                for name, values in metadata.items():
+                    index = schema.get_field_index(name)
+                    updated = updated.set_column(index, schema.field(index), pa.array(values, type=schema.field(index).type))
+            status_counts.update(replacements["pos_status"])
             writer.write_batch(updated)
             num_rows += batch.num_rows
 
@@ -256,7 +302,8 @@ def annotate_token_file(
         _commit_annotations(token_temp, token_path, summary_temp, summary_path)
         token_temp = None
         summary_temp = None
-        return AnnotationResult(model, language, num_rows, len(tagged_samples), token_path, summary_path)
+        return AnnotationResult(model, language, num_rows, len(tagged_samples), token_path, summary_path,
+                                status_counts=dict(status_counts))
     finally:
         if writer is not None:
             with suppress(Exception):
@@ -280,8 +327,19 @@ def _annotate_partition(
     batch_size: int,
     tagger_factory: Callable[[dict[str, Any]], Any] | None,
     progress: Callable[[str], None] | None,
+    tokenizer_specs: dict | None = None,
+    trust_remote_code: bool = False,
+    allow_unavailable: bool = False,
 ) -> AnnotationResult:
     model_root, model, language = task
+    tokenizer = None
+    if tokenizer_specs is not None:
+        from transformers import AutoTokenizer
+        spec = tokenizer_specs[model]
+        tokenizer = AutoTokenizer.from_pretrained(
+            spec["model_name"],
+            trust_remote_code=spec.get("runtime_overrides", {}).get("trust_remote_code", trust_remote_code),
+        )
     summary = None
     if lexical.get("save_pos_posterior_summary", True):
         summary = model_root / "lexical_analysis" / "pos_posterior_summary" / f"{language}.csv"
@@ -290,11 +348,13 @@ def _annotate_partition(
         model_root / "generated_outputs" / f"{language}.parquet",
         model=model, language=language, languages=languages, lexical_config=lexical,
         summary_path=summary, batch_size=batch_size, tagger_factory=tagger_factory, progress=progress,
+        tokenizer=tokenizer, allow_unavailable=allow_unavailable,
     )
     if progress is not None:
         if result.status == "no_token_file":
             progress(f"[{model}/{language}] No token file, skipped.")
         else:
+            progress(f"[{model}/{language}] POS coverage by status: {result.status_counts}")
             progress(f"[{model}/{language}] Annotated {result.num_rows:,} token rows from {result.num_samples:,} samples.")
     return result
 
@@ -384,6 +444,8 @@ def annotate_outputs(
     tagger_factory: Callable[[dict[str, Any]], Any] | None = None,
     progress: Callable[[str], None] | None = None,
     workers: int = 1,
+    repair_offsets: bool = False,
+    allow_unavailable: bool = False,
 ) -> list[AnnotationResult]:
     """Annotate existing outputs, optionally in parallel by model and language."""
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
@@ -403,6 +465,8 @@ def annotate_outputs(
         output_root = repo_root / output_root
     result_root = output_root / cfg["outputs"]["result_dir"]
     lexical = dict(cfg.get("lexical_analysis", {}))
+    if allow_unavailable:
+        lexical["strict"] = False
     stanza_root = Path(lexical.get("stanza_model_dir", "outputs/stanza_resources"))
     if not stanza_root.is_absolute():
         stanza_root = repo_root / stanza_root
@@ -415,6 +479,9 @@ def annotate_outputs(
     annotate_partition = partial(
         _annotate_partition, languages=languages, lexical=lexical, batch_size=batch_size,
         tagger_factory=_worker_tagger if workers > 1 and tagger_factory is None else tagger_factory,
+        tokenizer_specs=configured if repair_offsets else None,
+        trust_remote_code=cfg.get("runtime", {}).get("trust_remote_code", False),
+        allow_unavailable=allow_unavailable,
     )
     if workers <= 1:
         return [annotate_partition(task, progress=progress) for task in tasks]

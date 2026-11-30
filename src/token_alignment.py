@@ -55,23 +55,43 @@ def _prefix_offsets(tokenizer, ids: list[int], positions: list[int], text: str) 
     spans = {}
     previous_end: int | None = 0
     furthest_end = 0
+    partial_positions = []
     for position in positions:
         if position >= _MAX_PREFIX_TOKENS:
             break
         prefix = text if position == len(ids) - 1 else _decode(tokenizer, ids[:position + 1])
         # Incomplete UTF-8 often decodes to U+FFFD. A decoder may also omit the
         # incomplete bytes entirely, leaving the previous boundary unchanged.
-        if prefix is None or prefix.endswith("\ufffd") or not text.startswith(prefix):
+        if prefix is not None and prefix.endswith("\ufffd") and text.startswith(prefix.rstrip("\ufffd")):
+            if previous_end is not None and len(prefix.rstrip("\ufffd")) == previous_end:
+                partial_positions.append(position)
+            else:
+                previous_end = None
+                partial_positions.clear()
+            continue
+        if prefix is None or not text.startswith(prefix):
             previous_end = None
+            partial_positions.clear()
             continue
         end = len(prefix)
         if end < furthest_end:
             return {}
         if end == furthest_end:
-            previous_end = None
+            # SentencePiece can emit a standalone whitespace marker. Its
+            # stripped prefix contributes no characters, but the next visible
+            # piece still has a verified left boundary.
+            try:
+                piece = tokenizer.convert_ids_to_tokens(ids[position])
+            except (AttributeError, TypeError, ValueError):
+                piece = None
+            if not isinstance(piece, str) or piece not in {"▁", "Ġ"}:
+                previous_end = None
+                partial_positions.clear()
             continue
         if previous_end is not None and "\ufffd" not in text[previous_end:end]:
-            spans[position] = (previous_end, end)
+            for token_position in [*partial_positions, position]:
+                spans[token_position] = (previous_end, end)
+        partial_positions.clear()
         furthest_end = end
         previous_end = end
     return spans

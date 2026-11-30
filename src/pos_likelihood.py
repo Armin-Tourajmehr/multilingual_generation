@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import csv
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import pyarrow.compute as pc
 
-from .token_reports import atomic_report_path, iter_token_batches, posterior_ratios
+from .token_reports import atomic_report_path, iter_token_batches, token_log_ratios
 
 
 # Universal Dependencies v2 tags, including the miscellaneous category X.
@@ -28,6 +30,7 @@ class PosLikelihoodSummary:
     undefined_pairs_by_pos: np.ndarray
     dominated_pairs: np.ndarray  # threshold by POS tag
     coverage_by_source: tuple[tuple[str, int, int], ...]  # source, total rows, tagged rows
+    status_counts_by_source: tuple[dict[str, int], ...] = ()
 
     @property
     def tagged_token_rows(self) -> int:
@@ -48,11 +51,16 @@ def summarize_pos_likelihood(
     rows_by_source = np.zeros(len(candidates), dtype=np.int64)
     tagged_by_source = np.zeros_like(rows_by_source)
     observed_layers: set[int] = set()
+    status_counts = [{} for _ in candidates]
 
     for source, layer_ids, scores, batch in iter_token_batches(
         model_dir, model=model, candidates=candidates, phase="generated", layers=layers,
         extra_columns=("upos", "pos_status"),
+        include_log_scores=True,
     ):
+        for item in pc.value_counts(batch.column("pos_status")).to_pylist():
+            status = str(item["values"])
+            status_counts[source][status] = status_counts[source].get(status, 0) + item["counts"]
         rows_by_source[source] += batch.num_rows
         observed_layers.update(np.unique(layer_ids).tolist())
         codes = np.fromiter(
@@ -65,7 +73,7 @@ def summarize_pos_likelihood(
         tagged_by_source[source] += np.count_nonzero(usable)
         if not usable.any():
             continue
-        ratios = posterior_ratios(scores[usable], source)
+        ratios = token_log_ratios(scores, source, batch, candidates)[usable]
         codes = codes[usable]
         for tag_index in np.unique(codes):
             selected = codes == tag_index
@@ -75,12 +83,13 @@ def summarize_pos_likelihood(
             undefined_pairs[tag_index] += undefined
             defined_pairs[tag_index] += tag_ratios.size - undefined
             for threshold_index, threshold in enumerate(THRESHOLDS):
-                dominated[threshold_index, tag_index] += np.count_nonzero(tag_ratios < threshold)
+                dominated[threshold_index, tag_index] += np.count_nonzero(tag_ratios < np.log(threshold))
 
     if not tagged_rows.any():
         raise ValueError(
             "No usable continuation UPOS annotations were found in the selected layers. "
-            "Run scripts/annotate_outputs.py on these results, then retry."
+            "Run scripts/annotate_outputs.py on these results, then retry. "
+            f"Status counts by language: {dict(zip(candidates, status_counts))}"
         )
     return PosLikelihoodSummary(
         model, tuple(sorted(observed_layers)), int(rows_by_source.sum()), tagged_rows, defined_pairs,
@@ -88,6 +97,7 @@ def summarize_pos_likelihood(
         tuple((source, int(total), int(tagged)) for source, total, tagged in zip(
             candidates, rows_by_source, tagged_by_source,
         )),
+        tuple(status_counts),
     )
 
 
@@ -128,11 +138,13 @@ def _write_coverage_csv(path: Path, summary: PosLikelihoodSummary) -> None:
         writer = csv.writer(handle)
         writer.writerow([
             "model", "phase", "layers", "input_language", "total_token_rows", "tagged_token_rows",
-            "excluded_pos_rows", "annotation_coverage",
+            "excluded_pos_rows", "annotation_coverage", "pos_status_counts",
         ])
-        for source, total, tagged in summary.coverage_by_source:
+        for index, (source, total, tagged) in enumerate(summary.coverage_by_source):
             writer.writerow([summary.model, "generated", layers, source, total, tagged, total - tagged,
-                             tagged / total if total else ""])
+                             tagged / total if total else "",
+                             json.dumps(summary.status_counts_by_source[index], sort_keys=True)
+                             if summary.status_counts_by_source else ""])
 
 
 def _layer_caption(layers: tuple[int, ...]) -> str:

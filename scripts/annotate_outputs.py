@@ -19,6 +19,8 @@ def main() -> None:
     parser.add_argument("--models", nargs="+", help="Configured model keys to annotate; defaults to enabled models.")
     parser.add_argument("--batch-size", type=int, default=65536, help="Maximum token rows read per batch (default: 65536).")
     parser.add_argument("--workers", type=int, default=1, help="Model/language files to annotate concurrently (default: 1).")
+    parser.add_argument("--repair-offsets", action="store_true", help="Recompute token character offsets from saved IDs using the original tokenizer on CPU.")
+    parser.add_argument("--allow-unavailable-pos", action="store_true", help="Keep unavailable/error POS tags when a Stanza pipeline fails.")
     args = parser.parse_args()
     if args.batch_size <= 0:
         parser.error("--batch-size must be positive")
@@ -29,6 +31,7 @@ def main() -> None:
     annotate_outputs(
         cfg, models=args.models, batch_size=args.batch_size, workers=args.workers,
         progress=lambda message: print(message, flush=True),
+        repair_offsets=args.repair_offsets, allow_unavailable=args.allow_unavailable_pos,
     )
     print("CPU POS annotation completed.")
 

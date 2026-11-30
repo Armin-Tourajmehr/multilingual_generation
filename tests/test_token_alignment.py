@@ -47,7 +47,22 @@ class TokenAlignmentTests(unittest.TestCase):
         self.assertNotEqual(tokenizer.encode("abécd", add_special_tokens=False), ids)
 
         spans = align_generated_token_offsets(tokenizer, [[], ids], ["", "abécd"])
-        self.assertEqual(spans, [[], [(0, 1), NO_OFFSET, (1, 2), NO_OFFSET, NO_OFFSET, (3, 4), (4, 5), NO_OFFSET]])
+        self.assertEqual(spans, [[], [(0, 1), NO_OFFSET, (1, 2), (2, 3), (2, 3), (3, 4), (4, 5), NO_OFFSET]])
+
+    def test_sentencepiece_whitespace_markers_preserve_following_word_boundaries(self):
+        class SentencePieceTokenizer:
+            is_fast = False
+
+            def convert_ids_to_tokens(self, token_id):
+                return {1: "▁", 2: "hello", 3: "world"}[token_id]
+
+            def decode(self, ids, **kwargs):
+                return "".join(self.convert_ids_to_tokens(i) for i in ids).replace("▁", " ").strip()
+
+        spans, = align_generated_token_offsets(
+            SentencePieceTokenizer(), [[1, 2, 1, 3]], ["hello world"],
+        )
+        self.assertEqual(spans, [NO_OFFSET, (0, 5), NO_OFFSET, (5, 11)])
 
     def test_zero_length_partial_decode_never_assigns_combined_character_to_last_byte(self):
         class SlowTokenizer:

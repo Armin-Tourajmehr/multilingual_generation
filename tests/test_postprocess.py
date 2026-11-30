@@ -167,6 +167,53 @@ class PostprocessTests(unittest.TestCase):
         self.assertEqual([float(row["mean_posterior"]) for row in summaries], [0.25, 0.75, 0.25, 0.75])
         self.assert_no_temporary_files()
 
+    def test_failed_language_tagger_preserves_original_partition(self):
+        class UnavailableTagger(FakeTagger):
+            def tag_text(self, text, language):
+                return [], "unavailable"
+        original = self.token_path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "POS tagging failed"):
+            annotate_token_file(
+                self.token_path, self.generated_path, model="tiny", language="en", languages=["en", "fr"],
+                lexical_config={}, tagger_factory=UnavailableTagger,
+            )
+        self.assertEqual(self.token_path.read_bytes(), original)
+        result = annotate_token_file(
+            self.token_path, self.generated_path, model="tiny", language="en", languages=["en", "fr"],
+            lexical_config={}, tagger_factory=UnavailableTagger, allow_unavailable=True,
+        )
+        self.assertEqual(result.status_counts, {"unavailable": 4})
+        self.assert_no_temporary_files()
+
+    def test_cpu_offset_repair_recovers_tags_and_preserves_scores_and_original_ids(self):
+        class Tokenizer:
+            is_fast = True
+            all_special_ids = []
+            def __call__(self, texts, **kwargs):
+                return {"input_ids": [[ord(c) for c in text] for text in texts],
+                        "offset_mapping": [[(i, i + 1) for i in range(len(text))] for text in texts]}
+        table = self.original
+        for column in ("char_start", "char_end"):
+            index = table.schema.get_field_index(column)
+            table = table.set_column(index, table.schema.field(index), pa.array([0] * len(table), type=pa.int32()))
+        pq.write_table(table, self.token_path)
+        pq.write_table(pa.Table.from_pylist([
+            dict(sample_id=1, generated_text="abc", generated_token_ids=list(map(ord, "abc"))),
+            dict(sample_id=2, generated_text="xyz", generated_token_ids=list(map(ord, "xyz"))),
+        ], schema=pa.schema([("sample_id", pa.int32()), ("generated_text", pa.string()),
+                            ("generated_token_ids", pa.list_(pa.int32()))])), self.generated_path)
+        result = annotate_token_file(
+            self.token_path, self.generated_path, model="tiny", language="en", languages=["en", "fr"],
+            lexical_config={}, tagger_factory=FakeTagger, tokenizer=Tokenizer(),
+        )
+        after = pq.read_table(self.token_path)
+        self.assertEqual(result.status_counts, {"ok": 4})
+        self.assertEqual(after["char_start"].to_pylist(), [0, 1, 0, 1])
+        self.assertEqual(after["char_end"].to_pylist(), [1, 2, 1, 2])
+        for name in ("token_id", "sequence_position", "P_en", "P_fr", "audit_id"):
+            self.assertTrue(after[name].equals(self.original[name]), name)
+        self.assert_no_temporary_files()
+
     def test_progress_is_live_and_completion_follows_the_file_commit(self):
         events = []
         elapsed = 0.0
@@ -199,6 +246,7 @@ class PostprocessTests(unittest.TestCase):
             ("tag", "en", "abc"),
             ("progress", periodic),
             ("tag", "en", "xyz"),
+            ("progress", "[tiny/en] POS coverage by status: {'ok': 4}"),
             ("progress", completed),
             ("progress", "[tiny/fr] No token file, skipped."),
         ])

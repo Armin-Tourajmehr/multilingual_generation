@@ -322,12 +322,29 @@ python scripts/analyze_pos_likelihood_ratios.py --config configs/b200_config.yam
 Reports go under `outputs/b200/analysis_results/<model>/figures/` with the B200 preset.
 
 - `language_confusion.pdf` and `language_confusion.csv` use the highest-posterior component as the predicted language. Matrix rows are source prompt languages, and columns are predicted components. The PDF shows row-normalized matrices pooled across selected layers. The CSV includes counts and row rates per layer and pooled.
-- `token_likelihood_ratios.pdf`, `token_likelihood_ratios.csv`, and `token_likelihood_histogram.csv` use the paper's ratio \(P(A\mid h)/P(B\mid h)\) for each scored token and every candidate \(B\ne A\). The report shows the layerwise shares below, at, and above 1 and the pooled histogram below 1. It counts \(0/0\) as undefined and excludes those pairs from the fractions. Positive numerators over zero denominators contribute to the above-1 category.
+- `token_likelihood_ratios.pdf`, `token_likelihood_ratios.csv`, and `token_likelihood_histogram.csv` use the paper's ratio \(P(A\mid h)/P(B\mid h)\) for each scored token and every candidate \(B\ne A\). The report shows the layerwise shares below, at, and above 1 and the pooled histogram below 1. Saved log scores allow stable comparisons even when both probability columns are zero. For legacy files without log scores, the report counts \(0/0\) as undefined and excludes those pairs from the fractions; positive numerators over zero denominators contribute to the above-1 category.
 - `pos_likelihood_ratios.pdf` and `pos_likelihood_ratios.csv` report which UPOS tags make up the below-threshold pairs and what fraction of each tag's pairs fall below the threshold. The thresholds are 0.1, 0.2, 0.3, 0.4, 0.5, and 1.0. The report uses aligned UPOS tags from generated tokens. `pos_likelihood_coverage.csv` records usable and excluded rows by prompt language. If you deferred POS tagging, run `python scripts/annotate_outputs.py --config configs/b200_config.yaml` first.
 
 The confusion and ratio reports include both prompt and generated tokens by default. Use `--phase prompt` or `--phase generated` to select one. Each report accepts `--models`, `--layers`, `--results-dir`, and `--output-dir`. For example, `--models mgpt --layers $(seq 3 14)` selects the mGPT layer range used for the paper's confusion matrix. All reports pool the configured test languages and use transformer layers starting at 1.
 
 The reference language \(A\) is the saved `input_language` in both phases. The ratios use the saved posteriors, which include the fitted language priors. Prompt scores are in-sample under the Aya GMM fit. The saved POS tags are produced with Stanza configured for the prompt language. These reports count model-token observations, while the paper averaged subtoken hidden states to obtain word representations before scoring. [Shani and Basirat, Sections 4.3 and 5](https://aclanthology.org/2025.blackboxnlp-1.7.pdf)
+
+### Repairing POS coverage and underflowed ratios
+
+Token-level Parquet files now include finite `logP_<language>` scores alongside the `float32` probability columns. Token and POS ratio reports use log-probability differences for threshold comparisons, avoiding undefined ratios when two probabilities underflow to zero. Existing files without log scores remain readable and report their undefined pairs with a warning. Their lost probability information can be recovered by replaying the original saved IDs on the GPU.
+
+```bash
+python scripts/run_experiment.py --config configs/local_config.yaml --replay-saved-outputs
+python scripts/annotate_outputs.py --config configs/local_config.yaml --workers 6
+python scripts/plot_token_likelihood_ratios.py --config configs/local_config.yaml
+python scripts/analyze_pos_likelihood_ratios.py --config configs/local_config.yaml
+```
+
+Use the original run config and model checkpoint. Replay verifies the selected Aya samples against `generated_outputs`, preserves the saved continuations, and reuses matching PCA/GMM caches. It rewrites token scores and offsets, so run deferred POS annotation afterward. The extra log columns increase token-level storage.
+
+For a POS-only repair of existing scores, `annotate_outputs.py --repair-offsets` recomputes character spans using the original tokenizer and saved generated IDs on CPU, then aligns the POS tags to those spans. It preserves posterior values and token IDs. SentencePiece whitespace markers retain the following word's boundary, and verified byte pieces can share a decoded Unicode character span. Truly ambiguous spans keep the `no_offset` status.
+
+The annotator prints per-language counts for `ok`, `no_offset`, `unaligned` and other statuses. Missing Stanza resources or tagging errors stop the affected partition before replacement. Use `--allow-unavailable-pos` to explicitly permit unavailable tags. The POS coverage CSV also includes `pos_status_counts` to distinguish resource failures from alignment exclusions. Stanza uses its default tokenizer/POS packages and includes required multiword-token processing.
 
 ### Prompt confusion on Aya text tokens
 

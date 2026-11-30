@@ -134,6 +134,11 @@ def _pca_fingerprint(cfg: dict[str, Any], loaded: LoadedModel) -> str:
         "wiki_max_tokens": int(cfg["wikipedia"]["max_tokens_per_document"]),
         "wiki_shuffle_buffer_size": int(cfg["wikipedia"].get("shuffle_buffer_size", 10000)),
     }
+    load_quantization = loaded.spec.get("_load_quantization", "none")
+    if load_quantization != "none":
+        # Prevent reuse of full-precision PCA caches for quantized Qwen while
+        # leaving existing non-quantized model caches unchanged.
+        payload["load_quantization"] = load_quantization
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -339,14 +344,22 @@ def _fit_pca_on_wikipedia(
                     f"hidden_states={n_layers}"
                 )
 
-            for layer, hidden in enumerate(
-                hidden_states
-            ):
+            for layer, hidden in enumerate(hidden_states):
+                # Qwen may be dispatched across multiple GPUs. The attention
+                # mask must be on the same device as the layer being indexed.
+                layer_mask = mask.to(
+                    device=hidden.device,
+                    non_blocking=True,
+                )
+                X = hidden[layer_mask]
 
-                X = hidden[mask]
+                # PCA accumulators and fitted PCA transforms live on loaded.device.
+                accumulator_device = accumulators[layer].device
+                if X.device != accumulator_device:
+                    X = X.to(accumulator_device, non_blocking=True)
 
                 accumulators[layer].update(X)
-                del X
+                del X, layer_mask
 
             del hidden_states, mask
 
@@ -601,21 +614,26 @@ def _fit_aya_gmms(
                 )
             )
 
-            for layer, pca in enumerate(
-                pcas
-            ):
+            for layer, pca in enumerate(pcas):
+                hidden = hidden_states[layer]
+                # Hidden states can be spread across GPUs by device_map="auto".
+                layer_mask = mask.to(
+                    device=hidden.device,
+                    non_blocking=True,
+                )
+                X = hidden[layer_mask]
 
-                X = hidden_states[
-                    layer
-                ][mask]
+                # The PCA transform and GMM sufficient statistics live on
+                # loaded.device; transfer only the selected token vectors.
+                pca_device = pca.mean.device
+                if X.device != pca_device:
+                    X = X.to(pca_device, non_blocking=True)
 
                 if X.numel() == 0:
+                    del X, layer_mask
                     continue
 
-                # PCA projection
                 Z = pca.transform(X)
-
-                # Update Gaussian statistics
                 update_gmm_stats(
                     sums,
                     sums_sq,
@@ -624,7 +642,7 @@ def _fit_aya_gmms(
                     language_idx,
                     Z,
                 )
-                del X, Z
+                del X, Z, layer_mask
 
             del hidden_states, mask
 
@@ -1032,18 +1050,31 @@ def _batch_posteriors(
     n_layers = min(len(hidden_states), len(pcas), len(gmms))
     if not sample_indices or n_layers == 0:
         return np.empty((n_layers, len(sample_indices), n_languages), dtype=np.float32)
-    device = hidden_states[0].device
-    sample_index = torch.tensor(sample_indices, dtype=torch.long, device=device)
-    sequence_index = torch.tensor(sequence_positions, dtype=torch.long, device=device)
     layer_posteriors = []
     for layer in range(n_layers):
-        vectors = hidden_states[layer][sample_index, sequence_index]
+        hidden = hidden_states[layer]
+        # Index tensors must be placed on the same device as this layer's
+        # hidden states. Each layer may be on a different GPU after auto dispatch.
+        sample_index = torch.tensor(
+            sample_indices, dtype=torch.long, device=hidden.device
+        )
+        sequence_index = torch.tensor(
+            sequence_positions, dtype=torch.long, device=hidden.device
+        )
+        vectors = hidden[sample_index, sequence_index]
+
+        # PCA and GMM objects are fitted on the reference device (loaded.device).
+        pca_device = pcas[layer].mean.device
+        if vectors.device != pca_device:
+            vectors = vectors.to(pca_device, non_blocking=True)
+
         projected = pcas[layer].transform(vectors)
         parts = [
             gmms[layer].posterior(projected[start:start + posterior_batch_size])
             for start in range(0, len(sample_indices), posterior_batch_size)
         ]
         layer_posteriors.append(torch.cat(parts, dim=0))
+        del sample_index, sequence_index, vectors, projected
     return torch.stack(layer_posteriors).detach().cpu().numpy()
 
 

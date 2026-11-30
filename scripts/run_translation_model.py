@@ -50,8 +50,15 @@ def _cuda_preflight(cfg: dict) -> None:
         )
     device = torch.device(f"cuda:{device_index}")
     print(f"PyTorch: {torch.__version__} | CUDA: {torch.version.cuda}")
-    print(f"GPU: {torch.cuda.get_device_name(device)}")
-    print(f"GPU memory: {torch.cuda.get_device_properties(device).total_memory / (1024**3):.1f} GiB")
+    print(f"Visible CUDA devices: {torch.cuda.device_count()}")
+    for index in range(torch.cuda.device_count()):
+        visible_device = torch.device(f"cuda:{index}")
+        visible_props = torch.cuda.get_device_properties(visible_device)
+        print(
+            f"GPU {index}: {torch.cuda.get_device_name(visible_device)} | "
+            f"{visible_props.total_memory / (1024**3):.1f} GiB"
+        )
+    print(f"Input/preflight GPU: {torch.cuda.get_device_name(device)}")
     spec = next(spec for spec in cfg["models"].values() if spec.get("enabled", False))
     wants_bf16 = (
         str(cfg["runtime"].get("mixed_precision", "fp16")).lower() == "bf16"
@@ -72,8 +79,15 @@ def main() -> None:
     parser.add_argument("--model", required=True,
                         help="One config key: mgpt, bloom, qwen, or llama3_1_8b.")
     parser.add_argument("--config", default=str(ROOT / "configs" / "config.yaml"))
-    parser.add_argument("--samples-per-direction", type=int, default=None,
-                        help="Optional cap. Omit to use all available English/Persian source rows.")
+    parser.add_argument(
+        "--samples-per-direction",
+        type=int,
+        default=1000,
+        help=(
+            "Maximum source samples per direction (default: 1000). "
+            "The EN->FA and FA->EN run is therefore capped at 2000 generated outputs total."
+        ),
+    )
     parser.add_argument("--force-refit-pca", action="store_true")
     parser.add_argument("--force-refit-gmm", action="store_true")
     parser.add_argument("--skip-pos-annotation", action="store_true")
@@ -85,8 +99,13 @@ def main() -> None:
         parser.error(
             f"Unknown model '{args.model}'. Available keys: {', '.join(cfg['models'])}"
         )
-    if args.samples_per_direction is not None and args.samples_per_direction <= 0:
+    if args.samples_per_direction <= 0:
         parser.error("--samples-per-direction must be positive.")
+    if args.samples_per_direction > 1000:
+        parser.error(
+            "This runner is configured for at most 2000 total outputs; "
+            "--samples-per-direction cannot exceed 1000."
+        )
 
     # Force a single-model run in memory. No manual YAML edits are needed, and
     # another enabled model can never start after this model completes.

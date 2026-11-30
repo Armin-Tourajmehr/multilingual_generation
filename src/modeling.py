@@ -7,11 +7,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 from .token_alignment import align_generated_token_offsets, render_chat_prompt
-from transformers import BitsAndBytesConfig
-import torch
+
 
 @dataclass
 class LoadedModel:
@@ -66,13 +65,13 @@ def _precision_context(device: torch.device, runtime: dict[str, Any]):
     raise ValueError(f"Unsupported mixed_precision mode: {mode}")
 
 
+def load_model(model_key: str, spec: dict[str, Any], runtime: dict[str, Any]) -> LoadedModel:
+    """Load a model, using NF4 4-bit weights for Qwen on constrained GPUs.
 
-def load_model(
-    model_key: str,
-    spec: dict[str, Any],
-    runtime: dict[str, Any]
-) -> LoadedModel:
-
+    Qwen is dispatched with ``device_map=auto`` because its quantized weights
+    may be split across multiple visible CUDA devices. The rest of the project
+    continues to use the original single-device loading path.
+    """
     device = _resolve_device(runtime)
     trust_remote_code = bool(runtime.get("trust_remote_code", False))
 
@@ -80,7 +79,6 @@ def load_model(
         spec["model_name"],
         trust_remote_code=trust_remote_code,
     )
-
     if tokenizer.pad_token is None:
         if tokenizer.eos_token is not None:
             tokenizer.pad_token = tokenizer.eos_token
@@ -88,118 +86,91 @@ def load_model(
             tokenizer.pad_token = tokenizer.unk_token
         else:
             raise RuntimeError(
-                f"Tokenizer for {model_key} has no pad/eos/unk token "
-                "to use for padding."
+                f"Tokenizer for {model_key} has no pad/eos/unk token to use for padding."
             )
-
     # Left padding is important for decoder-only batched generation.
     tokenizer.padding_side = "left"
 
     kwargs: dict[str, Any] = {
         "trust_remote_code": trust_remote_code,
-        "low_cpu_mem_usage": bool(
-            runtime.get("low_cpu_mem_usage", True)
-        ),
+        "low_cpu_mem_usage": bool(runtime.get("low_cpu_mem_usage", True)),
     }
-
     dtype = _dtype(spec.get("torch_dtype", "auto"))
-
-    # Current Transformers versions support `dtype`.
+    # `dtype` is the current Transformers argument (torch_dtype is deprecated).
     kwargs["dtype"] = dtype
-
     if spec.get("attn_implementation") is not None:
         kwargs["attn_implementation"] = spec["attn_implementation"]
 
-    # --------------------------------------------------------
-    # Qwen: 4-bit quantization for GPUs with limited VRAM
-    # Other models: keep the original loading procedure
-    # --------------------------------------------------------
-
     use_4bit = model_key.lower() == "qwen"
+    loaded_spec = dict(spec)
+    loaded_spec["_load_quantization"] = "bnb_nf4_4bit" if use_4bit else "none"
 
     if use_4bit:
-        print(f"[{model_key}] Loading with 4-bit NF4 quantization...")
+        try:
+            import bitsandbytes  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "Qwen 4-bit loading requires bitsandbytes. Install it with "
+                "`pip install -q bitsandbytes accelerate`, then restart the session."
+            ) from exc
 
-        quantization_config = BitsAndBytesConfig(
+        print(f"[{model_key}] Loading with 4-bit NF4 quantization...", flush=True)
+        kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=torch.float16,
         )
-
-        kwargs["quantization_config"] = quantization_config
+        # Auto dispatch may split layers across visible CUDA devices.
         kwargs["device_map"] = "auto"
 
-    model = AutoModelForCausalLM.from_pretrained(
-        spec["model_name"],
-        **kwargs
-    )
+    model = AutoModelForCausalLM.from_pretrained(spec["model_name"], **kwargs)
 
-    # Do NOT call model.to(device) for the quantized model.
-    # device_map="auto" handles placement.
+    # Quantized/dispatched models must not be moved with model.to(...).
     if not use_4bit:
         model = model.to(device)
 
     model.eval()
 
-    print(
-        f"[{model_key}] GPU: "
-        f"{torch.cuda.get_device_name(device.index or 0)}"
-    )
+    if use_4bit:
+        # Inputs must start on the device hosting the token embeddings.
+        # This is normally cuda:0, but derive it from the actual dispatch map.
+        input_embeddings = model.get_input_embeddings()
+        embedding_device = input_embeddings.weight.device
+        if embedding_device.type != "cuda":
+            raise RuntimeError(
+                f"Qwen input embeddings are on {embedding_device}; expected a CUDA device."
+            )
+        device = embedding_device
 
-    props = torch.cuda.get_device_properties(device.index or 0)
-
-    print(
-        f"[{model_key}] GPU memory: "
-        f"{props.total_memory / (1024**3):.1f} GiB"
-    )
+    device_index = device.index if device.index is not None else 0
+    print(f"[{model_key}] Input device: {device}")
+    print(f"[{model_key}] GPU: {torch.cuda.get_device_name(device_index)}")
+    props = torch.cuda.get_device_properties(device_index)
+    print(f"[{model_key}] GPU memory: {props.total_memory / (1024**3):.1f} GiB")
 
     model_device = next(model.parameters()).device
-
     if model_device.type != "cuda":
         raise RuntimeError(
             f"Model parameters are on {model_device}, expected CUDA."
         )
 
-    param_dtypes = sorted({
-        str(p.dtype) for p in model.parameters()
-    })
-
+    param_dtypes = sorted({str(p.dtype) for p in model.parameters()})
     print(f"[{model_key}] Parameter dtype(s): {param_dtypes}")
     print(f"[{model_key}] 4-bit quantization: {use_4bit}")
 
-    if (
-        not use_4bit
-        and spec.get("torch_dtype") == "float16"
-        and any(
-            p.dtype != torch.float16
-            for p in model.parameters()
-        )
+    if use_4bit and hasattr(model, "hf_device_map"):
+        print(f"[{model_key}] Device map: {model.hf_device_map}")
+    elif spec.get("torch_dtype") == "float16" and any(
+        p.dtype != torch.float16 for p in model.parameters()
     ):
         print(
             f"[{model_key}] WARNING: not all parameters are FP16; "
             "continuing with reported dtypes."
         )
 
-    if hasattr(model, "hf_device_map"):
-        print(
-            f"[{model_key}] Device map: "
-            f"{model.hf_device_map}"
-        )
-
-    print(
-        f"[{model_key}] Model parameters device: "
-        f"{model_device}"
-    )
-
-    return LoadedModel(
-        model_key,
-        spec,
-        tokenizer,
-        model,
-        device
-    )
-
+    print(f"[{model_key}] Model parameters device: {model_device}")
+    return LoadedModel(model_key, loaded_spec, tokenizer, model, device)
 
 
 def _base_model(model):
@@ -467,19 +438,33 @@ def forward_generated_texts_with_context(
     max_sequence_len = max((len(prompt) + len(ids) for prompt, ids in zip(prompt_token_ids, output_token_ids)), default=0)
 
     max_output_len = max((len(ids) for ids in output_token_ids), default=0)
-    output_lengths = torch.tensor([len(ids) for ids in output_token_ids], device=loaded.device)
-    output_positions = torch.arange(max_output_len, device=loaded.device)[None, :]
-    valid_output = output_positions < output_lengths[:, None]
+    # Construct position metadata on CPU, then move it to each layer's device.
+    # With device_map="auto", different hidden-state layers may live on
+    # different GPUs, so a single CUDA index tensor cannot be reused globally.
+    output_lengths_cpu = torch.tensor(
+        [len(ids) for ids in output_token_ids], dtype=torch.long
+    )
+    output_positions_cpu = torch.arange(max_output_len, dtype=torch.long)[None, :]
+    valid_output_cpu = output_positions_cpu < output_lengths_cpu[:, None]
     # Continuations end at the right edge of every left-padded full sequence.
-    gather_positions = max_sequence_len - output_lengths[:, None] + output_positions
-    gather_positions = gather_positions.clamp(max=max(max_sequence_len - 1, 0))
+    gather_positions_cpu = max_sequence_len - output_lengths_cpu[:, None] + output_positions_cpu
+    gather_positions_cpu = gather_positions_cpu.clamp(max=max(max_sequence_len - 1, 0))
+
     output_hidden_states: list[torch.Tensor] = []
     for full_hidden in full_hidden_states:
+        layer_device = full_hidden.device
+        gather_positions = gather_positions_cpu.to(
+            device=layer_device, non_blocking=True
+        )
+        valid_output = valid_output_cpu.to(
+            device=layer_device, non_blocking=True
+        )
         output_hidden = full_hidden.gather(
             1, gather_positions[:, :, None].expand(-1, -1, full_hidden.shape[-1])
         )
         output_hidden.masked_fill_(~valid_output[:, :, None], 0)
         output_hidden_states.append(output_hidden)
+        del gather_positions, valid_output
 
     del full_hidden_states
     output_offsets = align_generated_token_offsets(loaded.tokenizer, output_token_ids, generated_texts)

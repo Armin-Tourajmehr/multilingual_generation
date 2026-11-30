@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare per-language CSV files from CohereLabs/aya_dataset."""
+"""Prepare Aya CSVs with Collection supplements for Estonian, Icelandic and Norwegian."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,8 @@ from src.config import load_config
 # Dataset language codes (mostly ISO 639-3) -> project codes (ISO 639-1).
 # Only Standard Arabic (arb) is allowed to map to project language "ar".
 STRICT_ARABIC_CODE = "arb"
+COLLECTION_DATASET = "CohereLabs/aya_collection_language_split"
+COLLECTION_CONFIGS = {"et": "estonian", "is": "icelandic", "no": "norwegian"}
 
 # Other Arabic varieties and the Arabic macrolanguage are excluded.
 EXCLUDED_ARABIC_CODES = {
@@ -31,6 +33,12 @@ EXCLUDED_ARABIC_CODES = {
 # Arabic is deliberately excluded from this general mapping.
 AYA_CODE_TO_ISO1 = {
     "ben": "bn", "bn": "bn",
+    "ell": "el", "gre": "el", "el": "el",
+    "est": "et", "et": "et",
+    "isl": "is", "ice": "is", "is": "is",
+    "nor": "no", "no": "no",
+    "swe": "sv", "sv": "sv",
+    "dan": "da", "da": "da",
     "eng": "en", "en": "en",
     "spa": "es", "es": "es",
     "eus": "eu", "baq": "eu", "eu": "eu",
@@ -96,6 +104,48 @@ def _map_aya_language_code(value: object) -> str | None:
     return None
 
 
+def _load_collection_language(language: str, language_name: str, max_samples: int, seed: int) -> pd.DataFrame:
+    """Take a reproducible bounded stream sample from one language's training split."""
+    subset = COLLECTION_CONFIGS[language]
+    print(
+        f"Loading {COLLECTION_DATASET}/{subset} "
+        f"(train, up to {max_samples:,} valid prompts) ...",
+        flush=True,
+    )
+    dataset = load_dataset(
+        COLLECTION_DATASET, subset, split="train", streaming=True,
+    ).shuffle(seed=seed, buffer_size=10000)
+    records = []
+    for row in dataset:
+        missing = {"inputs", "targets", "language", "id"} - row.keys()
+        if missing:
+            raise ValueError(f"Aya Collection is missing required fields: {sorted(missing)}")
+        code = str(row["language"]).strip().lower()
+        if _map_aya_language_code(code) != language:
+            raise ValueError(f"Unexpected language in {language_name} Aya Collection subset: {code!r}")
+        text = row["inputs"]
+        if not isinstance(text, str) or not text.strip():
+            continue
+        records.append({
+            "inputs": text,
+            "targets": row["targets"],
+            "language": language_name,
+            "language_code": code,
+            "final_language_code": language,
+            "source_dataset": COLLECTION_DATASET,
+            "source_config": subset,
+            "source_split": "train",
+            "source_id": str(row["id"]),
+        })
+        if len(records) % 500 == 0:
+            print(f"{language_name} prompts selected: {len(records):,}", flush=True)
+        if len(records) >= max_samples:
+            break
+    if not records:
+        raise RuntimeError(f"Aya Collection contains no usable {language_name} training prompts.")
+    return pd.DataFrame(records)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=str(ROOT / "configs" / "config.yaml"))
@@ -106,6 +156,9 @@ def main() -> None:
 
     cfg = load_config(args.config)
     languages = list(cfg["languages"])
+    for alias, canonical in (("est", "et"), ("isl", "is"), ("nor", "no")):
+        if alias in languages:
+            parser.error(f"Use '{canonical}' instead of '{alias}' in languages and language_names.")
     language_names = cfg["language_names"]
     output_dir = Path(args.output_dir or cfg["data"]["root_dir"])
     if not output_dir.is_absolute():
@@ -161,20 +214,34 @@ def main() -> None:
 
     df = df[df["final_language_code"].isin(languages)].copy()
 
+    collection_languages = {}
+    for lang in languages:
+        if lang in COLLECTION_CONFIGS and not df["final_language_code"].eq(lang).any():
+            supplement = _load_collection_language(
+                lang, language_names[lang], int(cfg["data"]["max_samples_per_language"]), seed,
+            )
+            df = pd.concat([df, supplement], ignore_index=True)
+            collection_languages[lang] = COLLECTION_CONFIGS[lang]
+
+    missing_languages = set(languages) - set(df["final_language_code"])
+    if missing_languages:
+        raise RuntimeError(
+            f"Aya contains no rows for configured languages: {', '.join(sorted(missing_languages))}. "
+            "Check the dataset language-code mapping and availability."
+        )
+
     for lang in languages:
         language_df = df[df["final_language_code"] == lang].copy()
-        if language_df.empty:
-            raise RuntimeError(
-                f"Aya contains no rows for configured language {lang} ({language_names[lang]}). "
-                "Check the dataset language-code mapping and availability."
-            )
         language_df = language_df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
         language_df.insert(0, "sample_id", range(1, len(language_df) + 1))
         language_df.insert(2, "main_language", language_names[lang])
-        language_df = language_df[[
+        columns = [
             "sample_id", "final_language_code", "main_language", "language",
             "language_code", "inputs", "targets",
-        ]]
+        ]
+        if lang in collection_languages:
+            columns += ["source_dataset", "source_config", "source_split", "source_id"]
+        language_df = language_df[columns]
         language_df.to_csv(output_dir / f"{lang}.csv", index=False, encoding="utf-8-sig")
         print(f"{lang:>3} | {len(language_df):>8,}")
 
@@ -183,6 +250,9 @@ def main() -> None:
             "language_code": lang,
             "language": language_names[lang],
             "num_samples": int((df["final_language_code"] == lang).sum()),
+            "source_dataset": COLLECTION_DATASET if lang in collection_languages else args.dataset,
+            "source_config": collection_languages.get(lang, ""),
+            "source_split": "train",
         }
         for lang in languages
     ])

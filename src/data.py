@@ -13,7 +13,7 @@ class DataError(RuntimeError):
 
 # Cache the deterministic subset only. Include the sampling parameters in the key
 # so smoke tests and full runs in one Python process cannot accidentally share rows.
-_AYA_CACHE: dict[tuple[str, int, int, str, str, int, int], pd.DataFrame] = {}
+_AYA_CACHE: dict[tuple[str, int, int, str, str, str, int, int], pd.DataFrame] = {}
 
 
 def _aya_file(cfg: dict[str, Any], language: str) -> Path:
@@ -31,7 +31,7 @@ def _aya_sampling_seed(cfg: dict[str, Any]) -> int:
     return int(cfg["data"].get("sampling_seed", cfg["project"].get("seed", 42)))
 
 
-def _cache_key(cfg: dict[str, Any], language: str) -> tuple[str, int, int, str, str, int, int]:
+def _cache_key(cfg: dict[str, Any], language: str) -> tuple[str, int, int, str, str, str, int, int]:
     path = _aya_file(cfg, language)
     stat = path.stat() if path.exists() else None
     return (
@@ -40,6 +40,7 @@ def _cache_key(cfg: dict[str, Any], language: str) -> tuple[str, int, int, str, 
         _aya_sampling_seed(cfg),
         str(cfg["data"]["input_column"]),
         str(cfg["data"]["sample_id_column"]),
+        str(cfg["data"].get("target_column", "targets")),
         int(stat.st_mtime_ns) if stat is not None else 0,
         int(stat.st_size) if stat is not None else 0,
     )
@@ -60,8 +61,15 @@ def _load_aya_language(cfg: dict[str, Any], language: str) -> pd.DataFrame:
 
     input_col = str(cfg["data"]["input_column"])
     sample_id_col = str(cfg["data"]["sample_id_column"])
+    target_col = str(cfg["data"].get("target_column", "targets"))
     try:
-        df = pd.read_csv(path, usecols=[input_col, sample_id_col])
+        # Targets are optional metadata used by the translation-direction report.
+        # The existing PCA/GMM/generation stages continue to consume only inputs.
+        header = pd.read_csv(path, nrows=0).columns
+        usecols = [input_col, sample_id_col]
+        if target_col in header:
+            usecols.append(target_col)
+        df = pd.read_csv(path, usecols=usecols)
     except (ValueError, pd.errors.ParserError) as exc:
         raise DataError(
             f"Could not read required columns {input_col!r}, {sample_id_col!r} from {path}: {exc}"

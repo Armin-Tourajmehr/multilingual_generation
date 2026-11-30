@@ -177,3 +177,20 @@ outputs:
   root_dir: outputs
   gmm_dir: aya_gmms
   result_dir: analysis_results
+
+# Additional bidirectional translation-direction experiment.
+# PCA still uses Wikipedia and GMM still uses every configured Aya language.
+translation_directions:
+  enabled: true
+  output_dir: translation_directions
+  samples_per_direction: null  # null = use every usable row in en.csv and fa.csv
+  sampling_seed: 42
+  directions:
+    - name: en_to_fa
+      source_language: en
+      target_language: fa
+      instruction: "Please answer in Persian (Farsi). Write your complete response in Persian, using Persian script."
+    - name: fa_to_en
+      source_language: fa
+      target_language: en
+      instruction: "لطفاً پاسخ کامل را به زبان انگلیسی بنویس. تمام پاسخ باید انگلیسی باشد."

@@ -83,6 +83,12 @@ def validate_config(cfg: dict[str, Any]) -> None:
         overrides = spec.get("runtime_overrides", {})
         if not isinstance(overrides, dict):
             raise ConfigError(f"models.{name}.runtime_overrides must be a mapping.")
+        for key in ("wikipedia_batch_size", "evaluation_batch_size", "generation_batch_size", "max_input_tokens", "posterior_batch_size"):
+            if key in overrides:
+                _positive_int(overrides[key], f"models.{name}.runtime_overrides.{key}")
+        attention = spec.get("attn_implementation")
+        if attention is not None and (not isinstance(attention, str) or not attention.strip()):
+            raise ConfigError(f"models.{name}.attn_implementation must be a non-empty string.")
     if not enabled_models:
         raise ConfigError("At least one model must be enabled.")
 
@@ -94,6 +100,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ConfigError("This implementation requires one diagonal Gaussian per language/layer.")
     if float(rep.get("gmm_reg_covar", 0.0)) <= 0:
         raise ConfigError("representation.gmm_reg_covar must be positive.")
+    if not isinstance(rep.get("equal_language_priors", False), bool):
+        raise ConfigError("representation.equal_language_priors must be true or false.")
 
     gen = cfg["generation"]
     _positive_int(gen.get("max_new_tokens"), "generation.max_new_tokens")
@@ -106,15 +114,64 @@ def validate_config(cfg: dict[str, Any]) -> None:
     runtime = cfg["runtime"]
     for key in ("evaluation_batch_size", "wikipedia_batch_size", "generation_batch_size", "max_input_tokens"):
         _positive_int(runtime.get(key), f"runtime.{key}")
+    _positive_int(runtime.get("posterior_batch_size", 512), "runtime.posterior_batch_size")
+    gc_interval = runtime.get("gc_collect_every_batches", 0)
+    if isinstance(gc_interval, bool) or not isinstance(gc_interval, int) or gc_interval < 0:
+        raise ConfigError("runtime.gc_collect_every_batches must be a non-negative integer.")
+    if not isinstance(runtime.get("log_performance", False), bool):
+        raise ConfigError("runtime.log_performance must be true or false.")
     if runtime.get("require_gpu", False) and runtime.get("device", "cuda") not in {"cuda", "gpu", "auto"}:
         raise ConfigError("GPU-only runtime.device must be cuda, gpu, or auto.")
     mixed_precision = str(runtime.get("mixed_precision", "fp16")).lower()
     if mixed_precision not in {"fp16", "bf16", "none", "off", "false"}:
         raise ConfigError("runtime.mixed_precision must be fp16, bf16, or disabled.")
 
+    if not isinstance(cfg["outputs"].get("save_preceding_token_posteriors", True), bool):
+        raise ConfigError("outputs.save_preceding_token_posteriors must be true or false.")
+
+    translation = cfg.get("translation_directions")
+    if translation is not None and not isinstance(translation, dict):
+        raise ConfigError("translation_directions must be a mapping.")
+    if translation is not None and not isinstance(translation.get("enabled", True), bool):
+        raise ConfigError("translation_directions.enabled must be true or false.")
+    if translation is not None and translation.get("enabled", True):
+        sample_limit = translation.get("samples_per_direction")
+        if sample_limit is not None:
+            _positive_int(sample_limit, "translation_directions.samples_per_direction")
+        if not isinstance(translation.get("sampling_seed", cfg["project"].get("seed", 42)), int):
+            raise ConfigError("translation_directions.sampling_seed must be an integer.")
+        directions = translation.get("directions")
+        if not isinstance(directions, list) or not directions:
+            raise ConfigError("translation_directions.directions must be a non-empty list.")
+        direction_names = set()
+        for index, direction in enumerate(directions):
+            if not isinstance(direction, dict):
+                raise ConfigError(f"translation_directions.directions[{index}] must be a mapping.")
+            name = direction.get("name")
+            source = direction.get("source_language")
+            target = direction.get("target_language")
+            instruction = direction.get("instruction")
+            if not all(isinstance(value, str) and value.strip() for value in (name, source, target, instruction)):
+                raise ConfigError(f"translation_directions.directions[{index}] needs non-empty name, source_language, target_language and instruction.")
+            if name in direction_names:
+                raise ConfigError(f"Duplicate translation direction name: {name}")
+            direction_names.add(name)
+            if source not in langs or target not in langs:
+                raise ConfigError(f"Translation direction {name} uses a language outside languages.")
+            if source == target:
+                raise ConfigError(f"Translation direction {name} must use different source and target languages.")
+        generation_overrides = translation.get("generation_overrides", {})
+        if not isinstance(generation_overrides, dict):
+            raise ConfigError("translation_directions.generation_overrides must be a mapping.")
+        if "max_new_tokens" in generation_overrides:
+            _positive_int(generation_overrides["max_new_tokens"], "translation_directions.generation_overrides.max_new_tokens")
+
     lexical = cfg.get("lexical_analysis", {})
     if not isinstance(lexical.get("enabled", True), bool):
         raise ConfigError("lexical_analysis.enabled must be true or false.")
+    for key, default in (("deferred", False), ("save_pos_posterior_summary", True)):
+        if not isinstance(lexical.get(key, default), bool):
+            raise ConfigError(f"lexical_analysis.{key} must be true or false.")
     spectral = cfg.get("spectral_embedding", {})
     if spectral.get("enabled", True):
         _positive_int(spectral.get("n_components", 2), "spectral_embedding.n_components")

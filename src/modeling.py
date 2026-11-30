@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import gc
+import inspect
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from .token_alignment import align_generated_token_offsets, render_chat_prompt
 
 
 @dataclass
@@ -87,6 +90,8 @@ def load_model(model_key: str, spec: dict[str, Any], runtime: dict[str, Any]) ->
     dtype = _dtype(spec.get("torch_dtype", "auto"))
     # torch_dtype remains broadly compatible across Transformers releases.
     kwargs["torch_dtype"] = dtype
+    if spec.get("attn_implementation") is not None:
+        kwargs["attn_implementation"] = spec["attn_implementation"]
 
     model = AutoModelForCausalLM.from_pretrained(spec["model_name"], **kwargs)
     model.to(device)
@@ -110,19 +115,53 @@ def _base_model(model):
     return getattr(model, "base_model", model)
 
 
+def _supports_position_ids(body) -> bool:
+    """Inspect once per model; BLOOM derives ALiBi positions from its mask."""
+    cached = getattr(body, "_multilingual_supports_position_ids", None)
+    if cached is not None:
+        return bool(cached)
+    try:
+        parameters = inspect.signature(body.forward).parameters
+    except (TypeError, ValueError):
+        supported = True
+    else:
+        supported = "position_ids" in parameters
+        if not supported and any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            # Wrapped/custom forwards may accept the argument through **kwargs.
+            # BLOOM's **deprecated_arguments does not implement position_ids.
+            supported = getattr(getattr(body, "config", None), "model_type", None) != "bloom"
+    body._multilingual_supports_position_ids = supported
+    return supported
+
+
+def _forward_hidden_states(loaded: LoadedModel, model_inputs: dict[str, torch.Tensor], runtime: dict[str, Any]):
+    """Use identical, mask-relative token positions in every representation pass."""
+    body = _base_model(loaded.model)
+    inputs = dict(model_inputs)
+    if _supports_position_ids(body):
+        mask = inputs["attention_mask"]
+        positions = mask.long().cumsum(dim=-1) - 1
+        positions.masked_fill_(mask == 0, 0)
+        inputs["position_ids"] = positions
+    with _precision_context(loaded.device, runtime):
+        try:
+            out = body(**inputs, output_hidden_states=True, return_dict=True, use_cache=False)
+        except TypeError as exc:
+            # Some wrapped models hide their signature. Cache the discovery so
+            # subsequent batches do not pay for an unsupported-argument retry.
+            if "position_ids" not in inputs or "unexpected keyword" not in str(exc) or "position_ids" not in str(exc):
+                raise
+            body._multilingual_supports_position_ids = False
+            inputs.pop("position_ids")
+            out = body(**inputs, output_hidden_states=True, return_dict=True, use_cache=False)
+    return list(out.hidden_states)
+
+
 def _format_inputs(loaded: LoadedModel, prompts: list[str]) -> list[str]:
     if not loaded.spec.get("use_chat_template", False):
         return prompts
     kwargs = loaded.spec.get("chat_template_kwargs") or {}
-    return [
-        loaded.tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}],
-            tokenize=False,
-            add_generation_prompt=True,
-            **kwargs,
-        )
-        for prompt in prompts
-    ]
+    return [render_chat_prompt(loaded.tokenizer, prompt, kwargs) for prompt in prompts]
 
 
 def _tokenize(loaded: LoadedModel, texts: list[str], max_length: int | None = None):
@@ -144,12 +183,9 @@ def _forward_on_device(
     runtime: dict[str, Any],
 ):
     tok = _tokenize(loaded, texts, max_tokens)
-    body = _base_model(loaded.model)
-    with _precision_context(loaded.device, runtime):
-        out = body(**tok, output_hidden_states=True, return_dict=True, use_cache=False)
-    hidden_states = list(out.hidden_states)
+    hidden_states = _forward_hidden_states(loaded, tok, runtime)
     mask = tok["attention_mask"].bool()
-    del out, tok
+    del tok
     return hidden_states, mask
 
 
@@ -198,15 +234,8 @@ def forward_texts_with_offsets(
     attention_mask = enc["attention_mask"].cpu().tolist()
     offsets = [[(int(a), int(b)) for a, b in row] for row in offsets_raw]
     model_inputs = {k: v.to(loaded.device, non_blocking=True) for k, v in enc.items()}
-    with _precision_context(loaded.device, runtime):
-        out = _base_model(loaded.model)(
-            **model_inputs,
-            output_hidden_states=True,
-            return_dict=True,
-            use_cache=False,
-        )
-    hidden_states = list(out.hidden_states)
-    del out, enc, model_inputs
+    hidden_states = _forward_hidden_states(loaded, model_inputs, runtime)
+    del enc, model_inputs
     return hidden_states, input_ids, offsets, attention_mask
 
 
@@ -219,8 +248,7 @@ def _generate_on_device(
 ) -> tuple[list[list[int]], list[str], int, list[list[int]]]:
     """Generate text without storing every layer's decode-time hidden states.
 
-    Generated texts are forwarded separately by the analysis stage. This avoids
-    retaining all per-step generation hidden states and fixes token/state alignment.
+    The analysis stage replays the generated IDs to extract contextual states.
     """
     if not prompts:
         raise ValueError("Generation received an empty prompt batch.")
@@ -260,12 +288,18 @@ def _generate_on_device(
         generated = loaded.model.generate(**tok, **kwargs)
 
     generated_ids = generated[:, input_width:].detach().cpu().tolist()
-    eos = loaded.tokenizer.eos_token_id
-    if eos is not None:
-        eos = int(eos)
+    # Generation may stop on several different EOS IDs (e.g. Llama's end-of-turn
+    # marker). Retain the sampled stop token and discard its batch-padding tail.
+    eos = getattr(
+        getattr(loaded.model, "generation_config", None),
+        "eos_token_id",
+        getattr(loaded.tokenizer, "eos_token_id", None),
+    )
+    eos_ids = {eos} if isinstance(eos, int) else set(eos or ())
+    if eos_ids:
         for i, ids in enumerate(generated_ids):
             for pos, token_id in enumerate(ids):
-                if int(token_id) == eos:
+                if token_id in eos_ids:
                     generated_ids[i] = ids[:pos + 1]
                     break
     texts = loaded.tokenizer.batch_decode(
@@ -278,72 +312,21 @@ def _generate_on_device(
 
 
 @torch.inference_mode()
-def forward_generated_texts_with_context(
+def replay_prompt_and_continuation(
     loaded: LoadedModel,
     prompt_token_ids: list[list[int]],
     generated_ids: list[list[int]],
-    generated_texts: list[str],
     runtime: dict[str, Any],
-) -> tuple[list[torch.Tensor], list[list[int]], list[list[tuple[int, int]]], list[list[int]]]:
-    """Forward decoded generated text appended to the actual tokenized prompt.
+) -> tuple[list[torch.Tensor], list[int]]:
+    """Return all contextual layers and each joined sequence's left padding.
 
-    This preserves prompt context for each output token. The output text is encoded
-    without automatically-added BOS/EOS tokens to obtain character offsets; those
-    token ids are appended to the actual prompt token ids, and the hidden states at
-    those output positions are returned in a compact output-only tensor. If decode /
-    re-encode changes a token sequence, the function warns but continues with the
-    re-encoded surface text, which is what the POS offsets describe.
+    For sample i, continuation token j is consumed at position
+    left_padding[i] + len(prompt_token_ids[i]) + j. Its selection state is at
+    the preceding position when that position belongs to the same sequence.
     """
-    if not (len(prompt_token_ids) == len(generated_ids) == len(generated_texts)):
-        raise ValueError("Prompt IDs, generated IDs and generated texts must have equal batch lengths.")
-
-    try:
-        enc = loaded.tokenizer(
-            generated_texts,
-            return_tensors="pt",
-            padding=True,
-            truncation=False,
-            add_special_tokens=False,
-            return_offsets_mapping=True,
-        )
-    except (NotImplementedError, TypeError, ValueError) as exc:
-        raise RuntimeError(
-            f"Tokenizer for model {loaded.name} must support fast-tokenizer offset_mapping "
-            "to align model tokens with Stanza POS tags."
-        ) from exc
-
-    encoded_ids_all = enc["input_ids"].detach().cpu().tolist()
-    encoded_mask_all = enc["attention_mask"].detach().cpu().tolist()
-    offset_all = enc.pop("offset_mapping").detach().cpu().tolist()
-    output_token_ids: list[list[int]] = []
-    output_offsets: list[list[tuple[int, int]]] = []
-    output_attention: list[list[int]] = []
-    sequences: list[list[int]] = []
-
-    all_special_ids = set(int(value) for value in (getattr(loaded.tokenizer, "all_special_ids", None) or []))
-    mismatched_samples = 0
-    for i, (prompt_ids, gen_ids, text) in enumerate(zip(prompt_token_ids, generated_ids, generated_texts)):
-        keep_positions = [j for j, keep in enumerate(encoded_mask_all[i]) if int(keep) == 1]
-        ids = [int(encoded_ids_all[i][j]) for j in keep_positions]
-        offsets = [(int(offset_all[i][j][0]), int(offset_all[i][j][1])) for j in keep_positions]
-
-        # Compare the surface-text round trip with the generated token stream, excluding
-        # special markers that decode(skip_special_tokens=True) intentionally removed.
-        generated_surface_ids = [int(t) for t in gen_ids if int(t) not in all_special_ids]
-        if generated_surface_ids != ids:
-            mismatched_samples += 1
-
-        output_token_ids.append(ids)
-        output_offsets.append(offsets)
-        output_attention.append([1] * len(ids))
-        sequences.append([int(t) for t in prompt_ids] + ids)
-
-    if mismatched_samples:
-        print(
-            f"[{loaded.name}] WARNING: decoded/re-encoded output token IDs differed for "
-            f"{mismatched_samples}/{len(generated_texts)} sample(s); using offsets/tokens "
-            "from the decoded text and forwarding that surface form with the original prompt IDs."
-        )
+    if len(prompt_token_ids) != len(generated_ids):
+        raise ValueError("Prompt IDs and generated IDs must have equal batch lengths.")
+    sequences = [list(prompt) + list(ids) for prompt, ids in zip(prompt_token_ids, generated_ids)]
 
     batch_size = len(sequences)
     max_sequence_len = max((len(seq) for seq in sequences), default=0)
@@ -351,63 +334,64 @@ def forward_generated_texts_with_context(
     if pad_token_id is None:
         raise RuntimeError(f"Tokenizer for {loaded.name} needs a pad_token_id for batched context forwarding.")
 
+    sequence_lengths = torch.tensor([len(sequence) for sequence in sequences], dtype=torch.long)
+    left_padding = max_sequence_len - sequence_lengths
     ids_tensor = torch.full((batch_size, max_sequence_len), int(pad_token_id), dtype=torch.long)
-    mask_tensor = torch.zeros((batch_size, max_sequence_len), dtype=torch.long)
-    position_tensor = torch.zeros((batch_size, max_sequence_len), dtype=torch.long)
-    left_padding: list[int] = []
-    for i, sequence in enumerate(sequences):
-        pad_len = max_sequence_len - len(sequence)
-        left_padding.append(pad_len)
-        if sequence:
-            ids_tensor[i, pad_len:] = torch.tensor(sequence, dtype=torch.long)
-            mask_tensor[i, pad_len:] = 1
-            position_tensor[i, pad_len:] = torch.arange(len(sequence), dtype=torch.long)
+    # Scatter all variable-length sequences at once rather than assigning one
+    # padded row at a time.
+    flat_ids = torch.tensor([token for sequence in sequences for token in sequence], dtype=torch.long)
+    sample_indices = torch.arange(batch_size).repeat_interleave(sequence_lengths)
+    sequence_starts = (sequence_lengths.cumsum(0) - sequence_lengths).repeat_interleave(sequence_lengths)
+    token_columns = torch.arange(flat_ids.numel()) - sequence_starts + left_padding[sample_indices]
+    ids_tensor[sample_indices, token_columns] = flat_ids
+    mask_tensor = (torch.arange(max_sequence_len)[None, :] >= left_padding[:, None]).long()
 
     model_inputs = {
         "input_ids": ids_tensor.to(loaded.device, non_blocking=True),
         "attention_mask": mask_tensor.to(loaded.device, non_blocking=True),
-        "position_ids": position_tensor.to(loaded.device, non_blocking=True),
     }
-    body = _base_model(loaded.model)
-    with _precision_context(loaded.device, runtime):
-        try:
-            out = body(
-                **model_inputs,
-                output_hidden_states=True,
-                return_dict=True,
-                use_cache=False,
-            )
-        except TypeError as exc:
-            # Some architectures (notably ALiBi-based BLOOM) do not accept explicit
-            # position_ids. Relative-position models can omit them safely.
-            if "position_ids" not in str(exc):
-                raise
-            model_inputs.pop("position_ids", None)
-            out = body(
-                **model_inputs,
-                output_hidden_states=True,
-                return_dict=True,
-                use_cache=False,
-            )
-    full_hidden_states = list(out.hidden_states)
+    return _forward_hidden_states(loaded, model_inputs, runtime), left_padding.tolist()
+
+
+@torch.inference_mode()
+def forward_generated_texts_with_context(
+    loaded: LoadedModel,
+    prompt_token_ids: list[list[int]],
+    generated_ids: list[list[int]],
+    generated_texts: list[str],
+    runtime: dict[str, Any],
+) -> tuple[list[torch.Tensor], list[list[int]], list[list[tuple[int, int]]], list[list[int]]]:
+    """Replay original prompt and continuation IDs, then align text offsets separately.
+
+    The returned hidden states correspond to the positions after consuming each
+    generated token, including special tokens. A token without a reliable text
+    span still has its original position and hidden state.
+    """
+    if not (len(prompt_token_ids) == len(generated_ids) == len(generated_texts)):
+        raise ValueError("Prompt IDs, generated IDs and generated texts must have equal batch lengths.")
+
+    output_token_ids = [list(ids) for ids in generated_ids]
+    output_attention = [[1] * len(ids) for ids in output_token_ids]
+    full_hidden_states, _ = replay_prompt_and_continuation(loaded, prompt_token_ids, output_token_ids, runtime)
+    max_sequence_len = max((len(prompt) + len(ids) for prompt, ids in zip(prompt_token_ids, output_token_ids)), default=0)
 
     max_output_len = max((len(ids) for ids in output_token_ids), default=0)
+    output_lengths = torch.tensor([len(ids) for ids in output_token_ids], device=loaded.device)
+    output_positions = torch.arange(max_output_len, device=loaded.device)[None, :]
+    valid_output = output_positions < output_lengths[:, None]
+    # Continuations end at the right edge of every left-padded full sequence.
+    gather_positions = max_sequence_len - output_lengths[:, None] + output_positions
+    gather_positions = gather_positions.clamp(max=max(max_sequence_len - 1, 0))
     output_hidden_states: list[torch.Tensor] = []
     for full_hidden in full_hidden_states:
-        output_hidden = torch.zeros(
-            (batch_size, max_output_len, full_hidden.shape[-1]),
-            device=full_hidden.device,
-            dtype=full_hidden.dtype,
+        output_hidden = full_hidden.gather(
+            1, gather_positions[:, :, None].expand(-1, -1, full_hidden.shape[-1])
         )
-        for i, (prompt_ids, out_ids) in enumerate(zip(prompt_token_ids, output_token_ids)):
-            if not out_ids:
-                continue
-            start = left_padding[i] + len(prompt_ids)
-            end = start + len(out_ids)
-            output_hidden[i, :len(out_ids), :] = full_hidden[i, start:end, :]
+        output_hidden.masked_fill_(~valid_output[:, :, None], 0)
         output_hidden_states.append(output_hidden)
 
-    del out, full_hidden_states, model_inputs, ids_tensor, mask_tensor, position_tensor
+    del full_hidden_states
+    output_offsets = align_generated_token_offsets(loaded.tokenizer, output_token_ids, generated_texts)
     return output_hidden_states, output_token_ids, output_offsets, output_attention
 
 

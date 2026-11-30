@@ -86,7 +86,7 @@ def run_translation_reports(
             affinity = summarize_language(
                 prompt_path,
                 continuation_path,
-                model=model_name,
+                model=model_key,
                 source_language=source,
                 target_language=str(direction["target_language"]),
                 candidates=candidates,
@@ -126,10 +126,10 @@ def run_translation_reports(
         # Original token-level NMI report, but pooling only the two source
         # partitions. Each row is classified against all configured GMM labels.
         prompt_nmi = summarize_prompt_nmi(
-            model_dir, model=model_name, candidates=candidates, source_languages=sources,
+            model_dir, model=model_key, candidates=candidates, source_languages=sources,
         )
         generated_nmi = summarize_generated_nmi(
-            model_dir, model=model_name, candidates=candidates, source_languages=sources,
+            model_dir, model=model_key, candidates=candidates, source_languages=sources,
         )
         nmi_path = figure_dir / "prompt_language_nmi.pdf"
         save_prompt_nmi_plot(
@@ -146,7 +146,7 @@ def run_translation_reports(
         # posterior candidate columns, separately for prompt and output tokens.
         confusion_summaries = [
             summarize_language_confusion(
-                model_dir, model=model_name, candidates=candidates,
+                model_dir, model=model_key, candidates=candidates,
                 source_languages=sources, phase=phase,
             )
             for phase in ("prompt", "generated")
@@ -164,7 +164,7 @@ def run_translation_reports(
         # Persian source prompts against the remaining 19 GMM candidates.
         token_summaries = [
             summarize_token_likelihood_ratios(
-                model_dir, model=model_name, candidates=candidates,
+                model_dir, model=model_key, candidates=candidates,
                 source_languages=sources, phase=phase,
             )
             for phase in ("prompt", "generated")
@@ -197,7 +197,7 @@ def run_translation_reports(
                 }
                 prompt_filter = AyaPromptTokenFilter(
                     model_dir,
-                    model=model_name,
+                    model=model_key,
                     languages=candidates,
                     tokenizer=tokenizer,
                     template_kwargs=model_spec.get("chat_template_kwargs") or {},
@@ -205,7 +205,7 @@ def run_translation_reports(
                     content_prefix_by_language=instruction_prefixes,
                 )
                 aya_summary = summarize_language_confusion(
-                    model_dir, model=model_name, candidates=candidates,
+                    model_dir, model=model_key, candidates=candidates,
                     source_languages=sources, phase="prompt", aya_prompt_filter=prompt_filter,
                 )
                 aya_pdf = figure_dir / "aya_prompt_confusion.pdf"
@@ -224,7 +224,7 @@ def run_translation_reports(
         if include_pos_report:
             try:
                 pos_summary = summarize_pos_likelihood(
-                    model_dir, model=model_name, candidates=candidates, source_languages=sources,
+                    model_dir, model=model_key, candidates=candidates, source_languages=sources,
                 )
                 pos_paths = save_pos_likelihood_report(figure_dir, pos_summary)
                 files.extend(str(path) for path in pos_paths)

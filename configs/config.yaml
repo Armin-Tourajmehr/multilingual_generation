@@ -90,11 +90,12 @@ models:
     chat_template_kwargs:
       enable_thinking: false
     torch_dtype: float16
-    # Conservative overrides if enabled on a sufficiently large GPU.
+    # Match the project's previous shared batch sizes.
+    # Qwen remains 4-bit quantized and sharded across the two T4 GPUs.
     runtime_overrides:
-      wikipedia_batch_size: 1
-      evaluation_batch_size: 1
-      generation_batch_size: 1
+      wikipedia_batch_size: 8
+      evaluation_batch_size: 8
+      generation_batch_size: 4
       max_input_tokens: 256
 
   llama3_1_8b:

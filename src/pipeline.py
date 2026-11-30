@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import warnings
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -39,6 +40,7 @@ from .modeling import (
     load_model,
     replay_prompt_and_continuation,
     release_model,
+    token_type_ids_policy,
 )
 
 from .lexical import StanzaTagger, align_pos_to_token
@@ -115,6 +117,7 @@ def _pca_fingerprint(cfg: dict[str, Any], loaded: LoadedModel) -> str:
     payload = {
         "implementation_version": "b200-analysis-v1",
         "position_policy": "attention-mask-relative-v1",
+        "token_type_ids_policy": token_type_ids_policy(loaded.spec),
         "model_key": loaded.name,
         "model_name": loaded.spec.get("model_name"),
         "model_revision": _model_revision(loaded),
@@ -397,6 +400,7 @@ def _fit_pca_on_wikipedia(
         ),
         "pca_components": n_components,
         "fingerprint": _pca_fingerprint(cfg, loaded),
+        "token_type_ids_policy": token_type_ids_policy(loaded.spec),
         "model_name": loaded.spec.get("model_name"),
         "model_revision": _model_revision(loaded),
         "languages": list(
@@ -815,6 +819,7 @@ def _fit_aya_gmms(
         "fingerprint": fingerprint,
         "pca_fingerprint": _pca_fingerprint(cfg, loaded),
         "pca_basis_fingerprint": pca_basis_fingerprint,
+        "token_type_ids_policy": token_type_ids_policy(loaded.spec),
     }
 
     with metadata_path.open(
@@ -1085,7 +1090,8 @@ def _measure_phase(performance: dict[str, Any] | None, phase: str, device: torch
         performance["phase_seconds"][phase] = perf_counter() - started
 
 
-def _saved_generation(cfg: dict[str, Any], model: str, language: str, path: Path, batch_size: int) -> dict:
+def _saved_generation(cfg: dict[str, Any], model: str, language: str, path: Path, batch_size: int,
+                      *, input_policy: str) -> dict:
     """Validate saved samples against the selected Aya inputs before rewriting scores."""
     expected = {}
     for chunk in iter_aya_batches(cfg, language, batch_size):
@@ -1096,9 +1102,21 @@ def _saved_generation(cfg: dict[str, Any], model: str, language: str, path: Path
     columns = ["model", "input_language", "sample_id", "prompt", "generated_text",
                "prompt_token_ids", "generated_token_ids"]
     with pq.ParquetFile(path) as source:
+        if "token_type_ids_policy" in source.schema_arrow.names:
+            columns.append("token_type_ids_policy")
+        else:
+            warnings.warn(
+                f"{path} has no token-type input policy metadata. Replay only rescores these old continuations; "
+                "run normally to regenerate them after changing model inputs.", RuntimeWarning,
+            )
         records = source.read(columns=columns).to_pylist()
     saved = {}
     for row in records:
+        if "token_type_ids_policy" in row and row["token_type_ids_policy"] != input_policy:
+            raise ValueError(
+                f"{path} was generated with a different token-type input policy. "
+                "Run without --replay-saved-outputs to generate continuations with the current config."
+            )
         key = (type(row["sample_id"]), row["sample_id"])
         if key in saved or row["model"] != model or row["input_language"] != language:
             raise ValueError(f"{path} has duplicate sample IDs or incorrect model/language labels")
@@ -1160,7 +1178,10 @@ def _analyze_model(
 
         for language in languages:
             outputs_path = result_dir / "generated_outputs" / f"{language}.parquet"
-            saved = _saved_generation(cfg, loaded.name, language, outputs_path, batch_size) if replay_saved_outputs else None
+            saved = _saved_generation(
+                cfg, loaded.name, language, outputs_path, batch_size,
+                input_policy=token_type_ids_policy(loaded.spec),
+            ) if replay_saved_outputs else None
             # Keep only small aggregates in memory; all token rows are streamed to Parquet.
             pos_buckets: dict[tuple[int, str, str], dict[str, Any]] = {}
             prompt_writer = prompt_writers[language] = PartitionWriter(
@@ -1202,6 +1223,7 @@ def _analyze_model(
                     "prompt": prompts,
                     "generated_text": generated_texts,
                     "generated_token_count": [len(ids) for ids in generated_ids],
+                    "token_type_ids_policy": [token_type_ids_policy(loaded.spec)] * len(sample_ids),
                 })
                 output_table = output_table.append_column(
                     "generated_token_ids", pa.array(generated_ids, type=pa.list_(pa.int64()))

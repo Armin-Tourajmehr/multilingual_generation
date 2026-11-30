@@ -73,6 +73,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ConfigError(f"models.{name} must be a mapping.")
         if not isinstance(spec.get("enabled", False), bool):
             raise ConfigError(f"models.{name}.enabled must be true or false.")
+        if not isinstance(spec.get("use_token_type_ids", False), bool):
+            raise ConfigError(f"models.{name}.use_token_type_ids must be true or false.")
         if spec.get("enabled", False):
             enabled_models.append(name)
             if not spec.get("model_name"):
@@ -83,6 +85,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
         overrides = spec.get("runtime_overrides", {})
         if not isinstance(overrides, dict):
             raise ConfigError(f"models.{name}.runtime_overrides must be a mapping.")
+        if "use_token_type_ids" in overrides:
+            raise ConfigError(f"Set models.{name}.use_token_type_ids directly, outside runtime_overrides.")
         for key in ("wikipedia_batch_size", "evaluation_batch_size", "generation_batch_size", "max_input_tokens", "posterior_batch_size"):
             if key in overrides:
                 _positive_int(overrides[key], f"models.{name}.runtime_overrides.{key}")

@@ -55,7 +55,8 @@ def test_saved_id_comparison_and_whitespace_report_leave_original_files_unchange
         pq.write_table(pa.Table.from_pylist(rows), path)
         before = path.read_bytes()
         model = Generator()
-        loaded = LoadedModel("local", {"model_name": "/local/checkpoint"}, Tokenizer(), model, torch.device("cpu"))
+        loaded = LoadedModel("local", {"model_name": "/local/checkpoint", "use_token_type_ids": True},
+                             Tokenizer(), model, torch.device("cpu"))
         examples = read_saved_examples(path, "local", "ar", 10)
         options = generation_options(dict(max_new_tokens=4, min_new_tokens=0), greedy=True,
                                      max_new_tokens=None, min_new_tokens=None, pad_id=0)
@@ -164,3 +165,20 @@ def test_token_type_comparison_rejects_tokenizers_without_that_field():
                                 {}, {}, output, seed=42, compare_token_types=True)
         assert not output.exists()
         assert not model.calls
+
+
+def test_normal_diagnostic_follows_configured_omit_policy():
+    model = Generator()
+    loaded = LoadedModel("local", {"model_name": "unused", "use_token_type_ids": False},
+                         Tokenizer(), model, torch.device("cpu"))
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "diagnostic"
+        report = diagnose_boundaries(
+            loaded, [dict(sample_id=85, prompt="اب", prompt_token_ids=[1, 8, 9, 2], generated_text="old")],
+            {"mixed_precision": "none"}, {}, output, seed=42, progress=lambda _: None,
+        )
+        assert len(model.calls) == 2
+        assert all(call[2] is None for call in model.calls)
+        assert all(row["token_type_condition"] == "configured_omit-v1" for row in report["summaries"])
+        metadata = json.loads((output / "metadata.json").read_text())
+        assert metadata["configured_token_type_ids_policy"] == "omit-v1"

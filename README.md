@@ -115,6 +115,27 @@ ar bn en es eu fa fr hi id ml mr ne pt sw ta te ur vi
 
 Models run sequentially so GPU memory is released between models.
 
+### Per-model token-type inputs
+
+Set `use_token_type_ids` directly on each model, alongside `use_chat_template`:
+
+```yaml
+models:
+  gptbase_dom_het3_1000mb:
+    enabled: true
+    model_name: /work/data/models/RISE/models/gptbase_dom_het3_1000mb/
+    model_type: causal_lm
+    use_chat_template: false
+    use_token_type_ids: false
+    torch_dtype: float16
+```
+
+`false` omits the `token_type_ids` input even if the tokenizer returns it. This is the default when the setting is absent. `true` supplies an all-zero token-type tensor for these single-sequence causal inputs, including during saved-ID replay. Use `true` only when this matches the model's training and its architecture accepts the field; zeros are active embedding inputs in GPT-2. This switch does not change BOS/EOS tokens, chat formatting, or token IDs. It belongs in the model entry, not `runtime_overrides`.
+
+The same policy applies to Wikipedia/PCA forwards, Aya/GMM forwards, generation, prompt scoring, and continuation replay. The selected policy is printed at model load and recorded in PCA/GMM metadata and new `generated_outputs` Parquet files. Cache fingerprints include it: old caches without policy tracking are rebuilt once, and changing the setting automatically rebuilds affected PCA/GMM caches. An unchanged subsequent run reuses matching caches.
+
+After correcting this setting for an affected checkpoint, run `scripts/run_experiment.py` normally to refit and regenerate continuations, then redo deferred POS annotation and the reports. `--replay-saved-outputs` only rescores existing text. It rejects new saved files with a different recorded token-type policy; older files without that metadata remain readable with a warning. Use a separate output root and PCA path if you want to retain previous results for comparison.
+
 ## Repository layout
 
 ```text
@@ -358,7 +379,7 @@ python scripts/diagnose_prompt_boundaries.py \
   --model gptbase_dom_het3_1000mb --language ar --samples 10
 ```
 
-By default it uses the config's generation settings and model runtime overrides. Both conditions run one example at a time with the same per-example seed. The saved-input baseline is generated again; stochastic outputs need not reproduce the earlier batched run. Saved IDs must end with the tokenizer's EOS. The script also verifies that the current tokenizer and input-length setting reproduce the saved IDs and preserves tokenizer fields such as `token_type_ids` in both conditions. A mismatch stops the diagnostic rather than changing additional inputs.
+By default it uses the config's generation settings, model runtime overrides, and per-model `use_token_type_ids` policy. Both conditions run one example at a time with the same per-example seed. The saved-input baseline is generated again; stochastic outputs need not reproduce the earlier batched run. Saved IDs must end with the tokenizer's EOS. The script also verifies that the current tokenizer and input-length setting reproduce the saved IDs. A mismatch stops the diagnostic rather than changing additional inputs.
 
 To test whether tokenizer-provided `token_type_ids` affect the generated text, run:
 
@@ -369,7 +390,7 @@ python scripts/diagnose_prompt_boundaries.py \
   --compare-token-types
 ```
 
-This produces four conditions: `saved_prompt`, `saved_prompt_without_token_types`, `without_final_eos`, and `without_final_eos_without_token_types`. The added conditions omit only the `token_type_ids` field; setting that field to zeros is not equivalent to omitting it for GPT-2. Input IDs, attention masks, generation settings, and per-example seeds remain matched within each comparison. If the tokenizer does not emit token-type IDs, the script stops rather than inventing them. Metadata and per-example records identify the prompt and token-type conditions explicitly. Compare each EOS format with and without token types before deciding which field policy matches the model's training. This flag changes only the diagnostic, not PCA/GMM fitting, replay, or the main generation pipeline.
+This produces four conditions: `saved_prompt`, `saved_prompt_without_token_types`, `without_final_eos`, and `without_final_eos_without_token_types`. This explicit ablation overrides the configured input policy: its baseline preserves tokenizer-provided token-type IDs and its added conditions omit only that field. Setting the field to zeros is not equivalent to omitting it for GPT-2. Input IDs, attention masks, generation settings, and per-example seeds remain matched within each comparison. If the tokenizer does not emit token-type IDs, the script stops rather than inventing them. Metadata records the configured policy and the explicit diagnostic conditions. Compare each EOS format with and without token types before deciding which field policy matches the model's training. This flag changes only the diagnostic; use the per-model config setting for the main experiment.
 
 Live messages and output summaries also count generated UNK IDs, including those hidden by `skip_special_tokens=True`, and report their fraction of all generated tokens. This distinguishes actual whitespace generation from repeated UNK tokens that disappear in the decoded surface text.
 

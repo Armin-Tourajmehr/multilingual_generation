@@ -61,6 +61,16 @@ class CharacterTokenizer:
         return result
 
 
+class TypedCharacterTokenizer(CharacterTokenizer):
+    """Emit a nonzero type field to exercise explicit omission/zeroing."""
+
+    def __call__(self, texts, **kwargs):
+        result = super().__call__(texts, **kwargs)
+        if kwargs.get("return_tensors") is not None:
+            result["token_type_ids"] = torch.full_like(result["input_ids"], 7)
+        return result
+
+
 class ModelingTests(unittest.TestCase):
     runtime = {"mixed_precision": "none"}
 
@@ -109,6 +119,64 @@ class ModelingTests(unittest.TestCase):
                 single_layer[0, torch.tensor(alone_mask[0]).bool()],
                 batch_layer[0, torch.tensor(batch_mask[0]).bool()], atol=2e-6, rtol=2e-6,
             )
+
+    def test_token_type_policy_matches_direct_gpt2_in_all_representation_paths(self):
+        states = {}
+        for enabled in (False, True):
+            with self.subTest(use_token_type_ids=enabled):
+                loaded = self.loaded()
+                loaded.spec["use_token_type_ids"] = enabled
+                loaded.tokenizer = TypedCharacterTokenizer()
+                inputs = dict(input_ids=torch.tensor([[1, 2, 3]]), attention_mask=torch.ones(1, 3, dtype=torch.long),
+                              position_ids=torch.arange(3)[None, :])
+                if enabled:
+                    inputs["token_type_ids"] = torch.zeros(1, 3, dtype=torch.long)
+                with torch.inference_mode():
+                    expected = self.gpt.base_model(**inputs, output_hidden_states=True, use_cache=False).hidden_states
+                raw, _ = forward_text_batch(loaded, ["abc"], None, self.runtime)
+                offsets, _, _, _ = forward_texts_with_offsets(loaded, ["abc"], None, self.runtime)
+                replay, _ = replay_prompt_and_continuation(loaded, [[1, 2]], [[3]], self.runtime)
+                for actual in (raw, offsets, replay):
+                    for layer, reference in zip(actual, expected):
+                        torch.testing.assert_close(layer, reference, atol=2e-6, rtol=2e-6)
+                states[enabled] = raw[-1]
+        self.assertFalse(torch.allclose(states[False], states[True]))
+
+    def test_generation_and_replay_match_with_each_token_type_policy(self):
+        for enabled in (False, True):
+            with self.subTest(use_token_type_ids=enabled):
+                loaded = self.loaded()
+                loaded.spec["use_token_type_ids"] = enabled
+                loaded.tokenizer = TypedCharacterTokenizer()
+                observed = []
+                fields = []
+
+                def capture_inputs(module, args, kwargs):
+                    fields.append(kwargs.get("token_type_ids"))
+
+                def capture_output(module, args, output):
+                    observed.append(output.last_hidden_state.detach().clone()[:, -1])
+
+                hooks = [self.gpt.base_model.register_forward_pre_hook(capture_inputs, with_kwargs=True),
+                         self.gpt.base_model.register_forward_hook(capture_output)]
+                try:
+                    with patch.object(loaded.tokenizer, "batch_decode", create=True, return_value=["", ""]):
+                        ids, _, _, prompts = generate_batch(
+                            loaded, ["ab", "cde"],
+                            dict(max_new_tokens=3, min_new_tokens=0, do_sample=False), self.runtime,
+                        )
+                finally:
+                    for hook in hooks:
+                        hook.remove()
+                self.assertEqual(len(observed), 3)
+                if enabled:
+                    self.assertTrue(all(value is not None and torch.count_nonzero(value) == 0 for value in fields))
+                else:
+                    self.assertTrue(all(value is None for value in fields))
+                replay, padding = replay_prompt_and_continuation(loaded, prompts, ids, self.runtime)
+                for step, actual in enumerate(observed):
+                    positions = [pad + len(prompt) + step - 1 for pad, prompt in zip(padding, prompts)]
+                    torch.testing.assert_close(replay[-1][torch.arange(2), positions], actual, atol=2e-6, rtol=2e-6)
 
     def test_replay_gathers_only_output_positions_and_zeros_padding(self):
         prompts = [[1, 2], [3], [4, 5, 6]]

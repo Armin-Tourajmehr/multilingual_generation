@@ -61,6 +61,21 @@ class ConfigurationTests(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     validate_config(cfg)
 
+    def test_per_model_token_type_setting_is_boolean_and_not_a_runtime_override(self):
+        for value in (False, True):
+            cfg = load_config(ROOT / "configs/config.yaml")
+            cfg["models"]["mgpt"]["use_token_type_ids"] = value
+            validate_config(cfg)
+        for value in ("false", None, 0, 1, "auto"):
+            cfg = load_config(ROOT / "configs/config.yaml")
+            cfg["models"]["mgpt"]["use_token_type_ids"] = value
+            with self.assertRaisesRegex(ConfigError, "use_token_type_ids must be true or false"):
+                validate_config(cfg)
+        cfg = load_config(ROOT / "configs/config.yaml")
+        cfg["models"]["mgpt"]["runtime_overrides"] = {"use_token_type_ids": False}
+        with self.assertRaisesRegex(ConfigError, "outside runtime_overrides"):
+            validate_config(cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -70,6 +70,7 @@ models:
     model_name: ai-forever/mGPT
     model_type: causal_lm
     use_chat_template: false
+    use_token_type_ids: false
     torch_dtype: bfloat16
     attn_implementation: sdpa
   bloom:
@@ -77,6 +78,7 @@ models:
     model_name: bigscience/bloom-560m
     model_type: causal_lm
     use_chat_template: false
+    use_token_type_ids: false
     torch_dtype: bfloat16
     attn_implementation: eager
   qwen:
@@ -84,6 +86,7 @@ models:
     model_name: Qwen/Qwen3-8B
     model_type: causal_lm
     use_chat_template: true
+    use_token_type_ids: false
     chat_template_kwargs:
       enable_thinking: false
     torch_dtype: bfloat16
@@ -98,6 +101,7 @@ models:
     model_name: meta-llama/Llama-3.1-8B-Instruct
     model_type: causal_lm
     use_chat_template: true
+    use_token_type_ids: false
     torch_dtype: bfloat16
     runtime_overrides:
       wikipedia_batch_size: 64

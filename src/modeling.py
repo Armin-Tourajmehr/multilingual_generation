@@ -21,6 +21,23 @@ class LoadedModel:
     device: torch.device
 
 
+def token_type_ids_policy(spec: dict[str, Any]) -> str:
+    """Version the explicit single-sequence token-type policy for cache reuse."""
+    enabled = spec.get("use_token_type_ids", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("use_token_type_ids must be a boolean model setting")
+    return "zeros-v1" if enabled else "omit-v1"
+
+
+def configure_token_type_ids(loaded: LoadedModel, model_inputs: dict) -> dict:
+    """Apply the same policy to tokenized inputs and original-ID replay."""
+    inputs = dict(model_inputs)
+    inputs.pop("token_type_ids", None)
+    if token_type_ids_policy(loaded.spec) == "zeros-v1":
+        inputs["token_type_ids"] = torch.zeros_like(inputs["input_ids"])
+    return inputs
+
+
 def _dtype(value: str | None):
     if value in (None, "auto"):
         return "auto"
@@ -108,6 +125,7 @@ def load_model(model_key: str, spec: dict[str, Any], runtime: dict[str, Any]) ->
     if spec.get("torch_dtype") == "float16" and any(p.dtype != torch.float16 for p in model.parameters()):
         print(f"[{model_key}] WARNING: not all parameters are FP16; continuing with reported dtypes.")
     print(f"[{model_key}] Model parameters device: {model_device}")
+    print(f"[{model_key}] Token-type IDs policy: {token_type_ids_policy(spec)}")
     return LoadedModel(model_key, spec, tokenizer, model, device)
 
 
@@ -137,7 +155,7 @@ def _supports_position_ids(body) -> bool:
 def _forward_hidden_states(loaded: LoadedModel, model_inputs: dict[str, torch.Tensor], runtime: dict[str, Any]):
     """Use identical, mask-relative token positions in every representation pass."""
     body = _base_model(loaded.model)
-    inputs = dict(model_inputs)
+    inputs = configure_token_type_ids(loaded, model_inputs)
     if _supports_position_ids(body):
         mask = inputs["attention_mask"]
         positions = mask.long().cumsum(dim=-1) - 1
@@ -253,7 +271,7 @@ def _generate_on_device(
     if not prompts:
         raise ValueError("Generation received an empty prompt batch.")
     rendered = _format_inputs(loaded, prompts)
-    tok = _tokenize(loaded, rendered, runtime.get("max_input_tokens") or None)
+    tok = configure_token_type_ids(loaded, _tokenize(loaded, rendered, runtime.get("max_input_tokens") or None))
     input_width = int(tok["input_ids"].shape[1])
     tokenized_prompt_ids = tok["input_ids"].detach().cpu().tolist()
     prompt_attention = tok["attention_mask"].detach().cpu().tolist()

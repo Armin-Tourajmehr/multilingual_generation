@@ -187,6 +187,7 @@ class PipelineTests(unittest.TestCase):
         self.assert_parquet_matches(path / "sentence_level_posteriors/en.parquet", sentences)
         outputs = [dict(model="fake", sample_id=sid, input_language="en", prompt=prompt,
                         generated_text=self.fixtures[prompt][0], generated_token_count=len(self.fixtures[prompt][1]),
+                        token_type_ids_policy="omit-v1",
                         generated_token_ids=self.fixtures[prompt][1], prompt_token_ids=self.prompt_ids[prompt])
                    for sid, prompt in zip([101, 102, 103], ["first", "empty", "last"])]
         self.assert_parquet_matches(path / "generated_outputs/en.parquet", outputs)
@@ -216,6 +217,25 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match"):
             self.run_analysis(replay_saved_outputs=True)
         self.assertEqual(token_path.read_bytes(), original)
+
+    def test_saved_replay_rejects_changed_token_type_policy_before_rewriting_scores(self):
+        path, _ = self.run_analysis()
+        token_path = path / "token_posteriors/en.parquet"
+        original = token_path.read_bytes()
+        self.loaded.spec["use_token_type_ids"] = True
+        with self.assertRaisesRegex(ValueError, "different token-type input policy"):
+            self.run_analysis(replay_saved_outputs=True)
+        self.assertEqual(token_path.read_bytes(), original)
+
+    def test_legacy_saved_replay_warns_about_unknown_input_policy(self):
+        path, _ = self.run_analysis()
+        generated = path / "generated_outputs/en.parquet"
+        table = pq.read_table(generated).drop(["token_type_ids_policy"])
+        pq.write_table(table, generated)
+        original = generated.read_bytes()
+        with self.assertWarnsRegex(RuntimeWarning, "no token-type input policy metadata"):
+            self.run_analysis(replay_saved_outputs=True)
+        self.assertEqual(generated.read_bytes(), original)
 
     def test_original_token_positions_keep_invisible_ids_and_exclude_special_ids(self):
         path, _ = self.run_analysis()
@@ -519,6 +539,14 @@ class PipelineTests(unittest.TestCase):
             load_or_fit(current_basis)
             forward.assert_not_called()
 
+            # Even with identical PCA tensors, changing model inputs requires a new GMM fit.
+            self.loaded.spec["use_token_type_ids"] = True
+            load_or_fit(current_basis)
+            forward.assert_called()
+            forward.reset_mock()
+            load_or_fit(current_basis)
+            forward.assert_not_called()
+
     def test_partition_writer_accepts_arrow_tables_and_legacy_rows(self):
         path = self.root / "partition.parquet"
         writer = pipeline.PartitionWriter(path)
@@ -532,6 +560,13 @@ class PipelineTests(unittest.TestCase):
         eager = pipeline._pca_fingerprint(self.cfg, self.loaded)
         self.loaded.spec["attn_implementation"] = "sdpa"
         self.assertNotEqual(eager, pipeline._pca_fingerprint(self.cfg, self.loaded))
+
+    def test_pca_fingerprint_tracks_explicit_token_type_policy(self):
+        omitted = pipeline._pca_fingerprint(self.cfg, self.loaded)
+        self.loaded.spec["use_token_type_ids"] = False
+        self.assertEqual(omitted, pipeline._pca_fingerprint(self.cfg, self.loaded))
+        self.loaded.spec["use_token_type_ids"] = True
+        self.assertNotEqual(omitted, pipeline._pca_fingerprint(self.cfg, self.loaded))
 
     def test_uniform_prior_option_is_honored_and_empirical_default_is_preserved(self):
         counts = {"en": 1, "fa": 3}

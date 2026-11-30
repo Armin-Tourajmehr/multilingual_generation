@@ -10,7 +10,7 @@ from typing import Callable
 import pyarrow.parquet as pq
 import torch
 
-from .modeling import LoadedModel, _precision_context
+from .modeling import LoadedModel, _precision_context, configure_token_type_ids, token_type_ids_policy
 
 
 def read_saved_examples(path: Path, model: str, language: str, count: int) -> list[dict]:
@@ -72,8 +72,9 @@ def diagnose_boundaries(loaded: LoadedModel, examples: list[dict], runtime: dict
     variants = [prompt_variants(row["prompt_token_ids"], tokenizer.eos_token_id) for row in examples]
     input_fields = []
     for example in examples:
-        # The production generator also passes tokenizer fields such as
-        # token_type_ids. Preserve them so only the final boundary changes.
+        # Validate tokenization before applying the configured model-input
+        # policy. The explicit ablation instead retains the raw tokenizer
+        # field in its baseline so the old behavior remains testable.
         encoded = tokenizer([example["prompt"]], return_tensors="pt", padding=True,
                             truncation=True, max_length=runtime.get("max_input_tokens") or None)
         if encoded["input_ids"].tolist() != [example["prompt_token_ids"]]:
@@ -88,10 +89,13 @@ def diagnose_boundaries(loaded: LoadedModel, examples: list[dict], runtime: dict
                 "The tokenizer does not emit token_type_ids; there is no token-type input to omit. "
                 "Run without --compare-token-types for the EOS-only comparison."
             )
+        if not compare_token_types:
+            encoded = configure_token_type_ids(loaded, encoded)
         input_fields.append(encoded)
-    type_conditions = ("tokenizer_default", "omitted") if compare_token_types else ("tokenizer_default",)
+    configured_policy = token_type_ids_policy(loaded.spec)
+    type_conditions = ("tokenizer_default", "omitted") if compare_token_types else (f"configured_{configured_policy}",)
     conditions = [
-        (name if types == "tokenizer_default" else f"{name}_without_token_types", name, types)
+        (f"{name}_without_token_types" if types == "omitted" else name, name, types)
         for name, _ in variants[0] for types in type_conditions
     ]
     effective_eos = getattr(loaded.model.generation_config, "eos_token_id", None)
@@ -112,11 +116,13 @@ def diagnose_boundaries(loaded: LoadedModel, examples: list[dict], runtime: dict
                                   for name in ("bos", "eos", "pad", "cls", "sep", "unk")},
         torch_version=torch.__version__,
         compare_token_types=compare_token_types,
+        configured_token_type_ids_policy=configured_policy,
         conditions=[dict(condition=name, prompt_condition=prompt, token_type_condition=types)
                     for name, prompt, types in conditions],
         comparison="Exact saved prompt IDs versus the same IDs with only their final tokenizer EOS removed. "
                    + ("Each prompt is also tested with token_type_ids omitted, preserving every other input. "
-                      if compare_token_types else "")
+                      "The baseline uses the tokenizer-provided field, overriding the configured policy for this ablation. "
+                      if compare_token_types else "Token-type inputs follow the configured per-model policy. ")
                    + "One sample at a time; identical per-example seed across conditions. No experiment files are rewritten.",
     )
     output_dir.mkdir(parents=True, exist_ok=True)

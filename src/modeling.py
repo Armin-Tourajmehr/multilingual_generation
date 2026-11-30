@@ -10,7 +10,8 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .token_alignment import align_generated_token_offsets, render_chat_prompt
-
+from transformers import BitsAndBytesConfig
+import torch
 
 @dataclass
 class LoadedModel:
@@ -65,7 +66,13 @@ def _precision_context(device: torch.device, runtime: dict[str, Any]):
     raise ValueError(f"Unsupported mixed_precision mode: {mode}")
 
 
-def load_model(model_key: str, spec: dict[str, Any], runtime: dict[str, Any]) -> LoadedModel:
+
+def load_model(
+    model_key: str,
+    spec: dict[str, Any],
+    runtime: dict[str, Any]
+) -> LoadedModel:
+
     device = _resolve_device(runtime)
     trust_remote_code = bool(runtime.get("trust_remote_code", False))
 
@@ -73,42 +80,126 @@ def load_model(model_key: str, spec: dict[str, Any], runtime: dict[str, Any]) ->
         spec["model_name"],
         trust_remote_code=trust_remote_code,
     )
+
     if tokenizer.pad_token is None:
         if tokenizer.eos_token is not None:
             tokenizer.pad_token = tokenizer.eos_token
         elif tokenizer.unk_token is not None:
             tokenizer.pad_token = tokenizer.unk_token
         else:
-            raise RuntimeError(f"Tokenizer for {model_key} has no pad/eos/unk token to use for padding.")
+            raise RuntimeError(
+                f"Tokenizer for {model_key} has no pad/eos/unk token "
+                "to use for padding."
+            )
+
     # Left padding is important for decoder-only batched generation.
     tokenizer.padding_side = "left"
 
     kwargs: dict[str, Any] = {
         "trust_remote_code": trust_remote_code,
-        "low_cpu_mem_usage": bool(runtime.get("low_cpu_mem_usage", True)),
+        "low_cpu_mem_usage": bool(
+            runtime.get("low_cpu_mem_usage", True)
+        ),
     }
+
     dtype = _dtype(spec.get("torch_dtype", "auto"))
-    # torch_dtype remains broadly compatible across Transformers releases.
-    kwargs["torch_dtype"] = dtype
+
+    # Current Transformers versions support `dtype`.
+    kwargs["dtype"] = dtype
+
     if spec.get("attn_implementation") is not None:
         kwargs["attn_implementation"] = spec["attn_implementation"]
 
-    model = AutoModelForCausalLM.from_pretrained(spec["model_name"], **kwargs)
-    model.to(device)
+    # --------------------------------------------------------
+    # Qwen: 4-bit quantization for GPUs with limited VRAM
+    # Other models: keep the original loading procedure
+    # --------------------------------------------------------
+
+    use_4bit = model_key.lower() == "qwen"
+
+    if use_4bit:
+        print(f"[{model_key}] Loading with 4-bit NF4 quantization...")
+
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.float16,
+        )
+
+        kwargs["quantization_config"] = quantization_config
+        kwargs["device_map"] = "auto"
+
+    model = AutoModelForCausalLM.from_pretrained(
+        spec["model_name"],
+        **kwargs
+    )
+
+    # Do NOT call model.to(device) for the quantized model.
+    # device_map="auto" handles placement.
+    if not use_4bit:
+        model = model.to(device)
+
     model.eval()
 
-    print(f"[{model_key}] GPU: {torch.cuda.get_device_name(device.index or 0)}")
+    print(
+        f"[{model_key}] GPU: "
+        f"{torch.cuda.get_device_name(device.index or 0)}"
+    )
+
     props = torch.cuda.get_device_properties(device.index or 0)
-    print(f"[{model_key}] GPU memory: {props.total_memory / (1024**3):.1f} GiB")
+
+    print(
+        f"[{model_key}] GPU memory: "
+        f"{props.total_memory / (1024**3):.1f} GiB"
+    )
+
     model_device = next(model.parameters()).device
+
     if model_device.type != "cuda":
-        raise RuntimeError(f"Model parameters are on {model_device}, expected CUDA.")
-    param_dtypes = sorted({str(p.dtype) for p in model.parameters()})
+        raise RuntimeError(
+            f"Model parameters are on {model_device}, expected CUDA."
+        )
+
+    param_dtypes = sorted({
+        str(p.dtype) for p in model.parameters()
+    })
+
     print(f"[{model_key}] Parameter dtype(s): {param_dtypes}")
-    if spec.get("torch_dtype") == "float16" and any(p.dtype != torch.float16 for p in model.parameters()):
-        print(f"[{model_key}] WARNING: not all parameters are FP16; continuing with reported dtypes.")
-    print(f"[{model_key}] Model parameters device: {model_device}")
-    return LoadedModel(model_key, spec, tokenizer, model, device)
+    print(f"[{model_key}] 4-bit quantization: {use_4bit}")
+
+    if (
+        not use_4bit
+        and spec.get("torch_dtype") == "float16"
+        and any(
+            p.dtype != torch.float16
+            for p in model.parameters()
+        )
+    ):
+        print(
+            f"[{model_key}] WARNING: not all parameters are FP16; "
+            "continuing with reported dtypes."
+        )
+
+    if hasattr(model, "hf_device_map"):
+        print(
+            f"[{model_key}] Device map: "
+            f"{model.hf_device_map}"
+        )
+
+    print(
+        f"[{model_key}] Model parameters device: "
+        f"{model_device}"
+    )
+
+    return LoadedModel(
+        model_key,
+        spec,
+        tokenizer,
+        model,
+        device
+    )
+
 
 
 def _base_model(model):

@@ -44,7 +44,10 @@ class StanzaTagger:
             "use_gpu": False,
             "verbose": False,
             "download_method": (
-                "reuse_resources" if allow_download else None
+                # A cached resources.json may describe older model packages
+                # than the installed Stanza downloads. Refresh it under the
+                # same lock as the model downloads to keep names/MD5s matched.
+                "download_resources" if allow_download else None
             ),
         }
 
@@ -288,7 +291,7 @@ def align_pos_to_token(
             "feats": "",
             "sentence_id": -1,
             "word_id": -1,
-            "pos_status": "unaligned",
+            "pos_status": "whitespace" if whitespace_only else "unaligned",
         }
     return {
         "word_text": best["word_text"],

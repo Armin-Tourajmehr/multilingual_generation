@@ -344,7 +344,25 @@ Use the original run config and model checkpoint. Replay verifies the selected A
 
 For a POS-only repair of existing scores, `annotate_outputs.py --repair-offsets` recomputes character spans using the original tokenizer and saved generated IDs on CPU, then aligns the POS tags to those spans. It preserves posterior values and token IDs. SentencePiece whitespace markers retain the following word's boundary, and verified byte pieces can share a decoded Unicode character span. Truly ambiguous spans keep the `no_offset` status.
 
-The annotator prints per-language counts for `ok`, `no_offset`, `unaligned` and other statuses. Missing Stanza resources or tagging errors stop the affected partition before replacement. Use `--allow-unavailable-pos` to explicitly permit unavailable tags. The POS coverage CSV also includes `pos_status_counts` to distinguish resource failures from alignment exclusions. Stanza uses its default tokenizer/POS packages and includes required multiword-token processing.
+The annotator prints per-language counts for `ok`, `no_offset`, `whitespace`, `unaligned` and other statuses. Whitespace-only spans are excluded from POS analysis and counted separately from non-whitespace spans that fail word alignment. Missing Stanza resources or tagging errors stop the affected partition before replacement. Use `--allow-unavailable-pos` to explicitly permit unavailable tags. The POS coverage CSV also includes `pos_status_counts` to distinguish resource failures from alignment exclusions. Stanza uses its default tokenizer/POS packages and includes required multiword-token processing.
+
+With `download_missing_models: true`, Stanza refreshes `resources.json` before loading a language pipeline, under the existing download lock. This keeps model names and checksums consistent with the installed Stanza resource release after an environment upgrade. Existing matching model files are reused. With downloads disabled, resources remain local and unchanged. If a run reports older checksums for newly downloaded models or a missing model filename from an older release, retry with downloads enabled after updating the code.
+
+### Diagnose prompt EOS boundaries
+
+Compare generation from the exact saved prompt IDs with generation after removing only their final tokenizer EOS ID. This GPU diagnostic loads one configured model and reads a few saved `generated_outputs` examples. It does not run PCA, GMM fitting, scoring, or annotation, and does not replace experiment results.
+
+```bash
+python scripts/diagnose_prompt_boundaries.py \
+  --config configs/local_config.yaml \
+  --model gptbase_dom_het3_1000mb --language ar --samples 10
+```
+
+By default it uses the config's generation settings and model runtime overrides. Both conditions run one example at a time with the same per-example seed. The saved-input baseline is generated again; stochastic outputs need not reproduce the earlier batched run. Saved IDs must end with the tokenizer's EOS. The script also verifies that the current tokenizer and input-length setting reproduce the saved IDs and preserves tokenizer fields such as `token_type_ids` in both conditions. A mismatch stops the diagnostic rather than changing additional inputs.
+
+For a second comparison using greedy decoding and allowing immediate EOS, add `--greedy --min-new-tokens 0`. These overrides apply equally to both conditions; compare them separately from the default-settings diagnostic. `--max-new-tokens` and `--seed` are also available. The diagnostic preserves the model's generation EOS configuration, prints a warning if it omits the tokenizer EOS, and records both configurations for inspection.
+
+Live messages show generated text with whitespace escapes. Outputs are saved under `<outputs.root_dir>/diagnostics/<model>/<language>/prompt_boundaries_<timestamp>/`: `generations.jsonl` contains original and regenerated text, exact input/output IDs and token strings, whitespace counts, and EOS termination; `summary.csv` compares blank-output and whitespace counts; `metadata.json` records the settings. Use `--results-dir` for archived model result folders or `--output-dir` for a new diagnostic directory. Existing diagnostic files are never overwritten. This test is intended for base-model configs with `use_chat_template: false`; it does not change the main pipeline's prompt formatting.
 
 ### Prompt confusion on Aya text tokens
 

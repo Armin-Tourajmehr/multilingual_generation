@@ -224,7 +224,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([row["token_id"] for row in first], [10, 11, 12, 15])
         self.assertEqual([row["sequence_position"] for row in first], [0, 1, 3, 4])
         self.assertEqual([row["token_position"] for row in first], [0, 1, 2, 3])
-        self.assertEqual((first[1]["token"], first[1]["pos_status"]), (" ", "unaligned"))
+        self.assertEqual((first[1]["token"], first[1]["pos_status"]), (" ", "whitespace"))
         self.assertEqual((first[-1]["token"], first[-1]["model_token"], first[-1]["pos_status"]),
                          ("", "id15", "no_offset"))
         self.assertEqual((first[-1]["char_start"], first[-1]["char_end"]), (0, 0))
@@ -362,7 +362,7 @@ class PipelineTests(unittest.TestCase):
         rows = deferred.to_pylist()
         status_by_token = {row["token_id"]: (row["pos_status"], row["upos"]) for row in rows}
         self.assertEqual(status_by_token[10], ("deferred", "POS_UNAVAILABLE"))
-        self.assertEqual(status_by_token[11], ("unaligned", "NO_WORD_ALIGNMENT"))
+        self.assertEqual(status_by_token[11], ("whitespace", "NO_WORD_ALIGNMENT"))
         self.assertEqual(status_by_token[15], ("no_offset", "SPECIAL_OR_EMPTY_OFFSET"))
         summary_path = path / "lexical_analysis/pos_posterior_summary/en.csv"
         self.assertFalse(summary_path.exists())

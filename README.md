@@ -348,7 +348,7 @@ The annotator prints per-language counts for `ok`, `no_offset`, `whitespace`, `u
 
 With `download_missing_models: true`, Stanza refreshes `resources.json` before loading a language pipeline, under the existing download lock. This keeps model names and checksums consistent with the installed Stanza resource release after an environment upgrade. Existing matching model files are reused. With downloads disabled, resources remain local and unchanged. If a run reports older checksums for newly downloaded models or a missing model filename from an older release, retry with downloads enabled after updating the code.
 
-### Diagnose prompt EOS boundaries
+### Diagnose prompt EOS boundaries and token-type inputs
 
 Compare generation from the exact saved prompt IDs with generation after removing only their final tokenizer EOS ID. This GPU diagnostic loads one configured model and reads a few saved `generated_outputs` examples. It does not run PCA, GMM fitting, scoring, or annotation, and does not replace experiment results.
 
@@ -359,6 +359,19 @@ python scripts/diagnose_prompt_boundaries.py \
 ```
 
 By default it uses the config's generation settings and model runtime overrides. Both conditions run one example at a time with the same per-example seed. The saved-input baseline is generated again; stochastic outputs need not reproduce the earlier batched run. Saved IDs must end with the tokenizer's EOS. The script also verifies that the current tokenizer and input-length setting reproduce the saved IDs and preserves tokenizer fields such as `token_type_ids` in both conditions. A mismatch stops the diagnostic rather than changing additional inputs.
+
+To test whether tokenizer-provided `token_type_ids` affect the generated text, run:
+
+```bash
+python scripts/diagnose_prompt_boundaries.py \
+  --config configs/local_config_rise_het3.yaml \
+  --model gptbase_dom_het3_1000mb --language ar --samples 10 \
+  --compare-token-types
+```
+
+This produces four conditions: `saved_prompt`, `saved_prompt_without_token_types`, `without_final_eos`, and `without_final_eos_without_token_types`. The added conditions omit only the `token_type_ids` field; setting that field to zeros is not equivalent to omitting it for GPT-2. Input IDs, attention masks, generation settings, and per-example seeds remain matched within each comparison. If the tokenizer does not emit token-type IDs, the script stops rather than inventing them. Metadata and per-example records identify the prompt and token-type conditions explicitly. Compare each EOS format with and without token types before deciding which field policy matches the model's training. This flag changes only the diagnostic, not PCA/GMM fitting, replay, or the main generation pipeline.
+
+Live messages and output summaries also count generated UNK IDs, including those hidden by `skip_special_tokens=True`, and report their fraction of all generated tokens. This distinguishes actual whitespace generation from repeated UNK tokens that disappear in the decoded surface text.
 
 For a second comparison using greedy decoding and allowing immediate EOS, add `--greedy --min-new-tokens 0`. These overrides apply equally to both conditions; compare them separately from the default-settings diagnostic. `--max-new-tokens` and `--seed` are also available. The diagnostic preserves the model's generation EOS configuration, prints a warning if it omits the tokenizer EOS, and records both configurations for inspection.
 

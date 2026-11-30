@@ -1,4 +1,4 @@
-"""Compare saved prompt IDs with and without their final EOS, without scoring."""
+"""Compare saved prompt EOS boundaries and optional token-type inputs."""
 from __future__ import annotations
 
 import csv
@@ -66,6 +66,7 @@ def generation_options(generation: dict, *, greedy: bool, max_new_tokens: int | 
 @torch.inference_mode()
 def diagnose_boundaries(loaded: LoadedModel, examples: list[dict], runtime: dict,
                         options: dict, output_dir: Path, *, seed: int,
+                        compare_token_types: bool = False,
                         metadata: dict | None = None, progress: Callable[[str], None] = print) -> dict:
     tokenizer = loaded.tokenizer
     variants = [prompt_variants(row["prompt_token_ids"], tokenizer.eos_token_id) for row in examples]
@@ -82,7 +83,17 @@ def diagnose_boundaries(loaded: LoadedModel, examples: list[dict], runtime: dict
             )
         if any(value.ndim != 2 or value.shape != encoded["input_ids"].shape for value in encoded.values()):
             raise ValueError("Expected tokenizer inputs to have one value per prompt token")
+        if compare_token_types and "token_type_ids" not in encoded:
+            raise ValueError(
+                "The tokenizer does not emit token_type_ids; there is no token-type input to omit. "
+                "Run without --compare-token-types for the EOS-only comparison."
+            )
         input_fields.append(encoded)
+    type_conditions = ("tokenizer_default", "omitted") if compare_token_types else ("tokenizer_default",)
+    conditions = [
+        (name if types == "tokenizer_default" else f"{name}_without_token_types", name, types)
+        for name, _ in variants[0] for types in type_conditions
+    ]
     effective_eos = getattr(loaded.model.generation_config, "eos_token_id", None)
     eos_ids = {effective_eos} if isinstance(effective_eos, int) else set(effective_eos or ())
     progress(f"Tokenizer BOS/EOS/PAD IDs: {tokenizer.bos_token_id}/{tokenizer.eos_token_id}/"
@@ -100,24 +111,33 @@ def diagnose_boundaries(loaded: LoadedModel, examples: list[dict], runtime: dict
         tokenizer_special_tokens={name: str(getattr(tokenizer, f"{name}_token", None))
                                   for name in ("bos", "eos", "pad", "cls", "sep", "unk")},
         torch_version=torch.__version__,
+        compare_token_types=compare_token_types,
+        conditions=[dict(condition=name, prompt_condition=prompt, token_type_condition=types)
+                    for name, prompt, types in conditions],
         comparison="Exact saved prompt IDs versus the same IDs with only their final tokenizer EOS removed. "
-                   "One sample at a time; identical per-pair seed. No experiment files are rewritten.",
+                   + ("Each prompt is also tested with token_type_ids omitted, preserving every other input. "
+                      if compare_token_types else "")
+                   + "One sample at a time; identical per-example seed across conditions. No experiment files are rewritten.",
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     for name in ("metadata.json", "generations.jsonl", "summary.csv"):
         if (output_dir / name).exists():
             raise FileExistsError(f"Choose a new output directory; {output_dir / name} already exists")
     (output_dir / "metadata.json").write_text(json.dumps(details, ensure_ascii=False, indent=2) + "\n")
-    counts = {name: Counter() for name, _ in variants[0]}
+    counts = {name: Counter() for name, _, _ in conditions}
+    unk_id = getattr(tokenizer, "unk_token_id", None)
     with (output_dir / "generations.jsonl").open("x", encoding="utf-8") as handle:
         for index, (example, pair, encoded) in enumerate(zip(examples, variants, input_fields)):
-            for name, ids in pair:
-                # Reset before both conditions so neither inherits the other's sampling stream.
+            for name, prompt_condition, type_condition in conditions:
+                ids = dict(pair)[prompt_condition]
+                # Reset before every condition to use the same sampling stream.
                 pair_seed = seed + index
                 torch.manual_seed(pair_seed)
                 if loaded.device.type == "cuda":
                     torch.cuda.manual_seed_all(pair_seed)
                 inputs = {key: value[:, :len(ids)].to(loaded.device) for key, value in encoded.items()}
+                if type_condition == "omitted":
+                    inputs.pop("token_type_ids")
                 with _precision_context(loaded.device, runtime):
                     sequences = loaded.model.generate(**inputs, **options)
                 if sequences.ndim != 2 or sequences.shape[0] != 1 or not torch.equal(sequences[0, :len(ids)], inputs["input_ids"][0]):
@@ -125,8 +145,10 @@ def diagnose_boundaries(loaded: LoadedModel, examples: list[dict], runtime: dict
                 generated = sequences[0, len(ids):].detach().cpu().tolist()
                 text = tokenizer.decode(generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
                 whitespace = sum(char.isspace() for char in text)
+                unknown_tokens = sum(token == unk_id for token in generated)
                 record = dict(
                     sample_id=example["sample_id"], condition=name, seed=pair_seed,
+                    prompt_condition=prompt_condition, token_type_condition=type_condition,
                     prompt=example["prompt"], saved_generated_text=example["generated_text"],
                     input_ids=ids, input_tokens=tokenizer.convert_ids_to_tokens(ids),
                     input_fields={key: value[0].detach().cpu().tolist() for key, value in inputs.items()},
@@ -136,6 +158,8 @@ def diagnose_boundaries(loaded: LoadedModel, examples: list[dict], runtime: dict
                     generated_text_with_specials=tokenizer.decode(
                         generated, skip_special_tokens=False, clean_up_tokenization_spaces=False),
                     generated_token_count=len(generated), character_count=len(text),
+                    unknown_tokens=unknown_tokens,
+                    unknown_token_fraction=unknown_tokens / len(generated) if generated else None,
                     whitespace_characters=whitespace,
                     trailing_whitespace_characters=len(text) - len(text.rstrip()),
                     whitespace_fraction=whitespace / len(text) if text else None,
@@ -146,15 +170,20 @@ def diagnose_boundaries(loaded: LoadedModel, examples: list[dict], runtime: dict
                 handle.flush()
                 bucket = counts[name]
                 bucket.update(samples=1, generated_tokens=len(generated), characters=len(text),
+                              unknown_tokens=unknown_tokens,
                               whitespace_characters=whitespace, blank_outputs=int(not text.strip()),
                               eos_terminated=int(record["ended_with_configured_eos"]))
                 progress(f"[{index + 1}/{len(examples)} sample {example['sample_id']!r} | {name}] "
-                         f"{text!r} | {len(generated)} tokens, {whitespace}/{len(text)} whitespace characters")
+                         f"{text!r} | {len(generated)} tokens, {unknown_tokens} UNK, "
+                         f"{whitespace}/{len(text)} whitespace characters")
     summaries = []
-    for name, bucket in counts.items():
+    for name, prompt_condition, type_condition in conditions:
+        bucket = counts[name]
         summaries.append(dict(
-            condition=name, **bucket,
+            condition=name, prompt_condition=prompt_condition, token_type_condition=type_condition, **bucket,
             mean_generated_tokens=bucket["generated_tokens"] / bucket["samples"],
+            unknown_token_fraction=(bucket["unknown_tokens"] / bucket["generated_tokens"]
+                                    if bucket["generated_tokens"] else None),
             whitespace_character_fraction=(bucket["whitespace_characters"] / bucket["characters"]
                                            if bucket["characters"] else None),
         ))

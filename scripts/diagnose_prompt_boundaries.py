@@ -24,9 +24,11 @@ def main():
     parser.add_argument("--results-dir", type=Path, help="Directory containing the saved model result folders.")
     parser.add_argument("--output-dir", type=Path, help="New directory for diagnostic outputs.")
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--greedy", action="store_true", help="Use greedy decoding for both conditions.")
+    parser.add_argument("--compare-token-types", action="store_true",
+                        help="Test both EOS formats with tokenizer-default token_type_ids and with that field omitted (four conditions).")
+    parser.add_argument("--greedy", action="store_true", help="Use greedy decoding for all conditions.")
     parser.add_argument("--max-new-tokens", type=int)
-    parser.add_argument("--min-new-tokens", type=int, help="Override for both conditions, e.g. 0 to allow early EOS.")
+    parser.add_argument("--min-new-tokens", type=int, help="Override for all conditions, e.g. 0 to allow early EOS.")
     args = parser.parse_args()
     cfg = load_config(args.config)
     if args.model not in cfg["models"] or args.language not in cfg["languages"] or args.samples <= 0:
@@ -56,6 +58,7 @@ def main():
         )
         report = diagnose_boundaries(
             loaded, examples, runtime, options, output, seed=seed,
+            compare_token_types=args.compare_token_types,
             metadata=dict(config_path=str(args.config.resolve()), source_path=str(source.resolve()),
                           language=args.language),
             progress=lambda message: print(message, flush=True),
@@ -63,8 +66,10 @@ def main():
         for row in report["summaries"]:
             fraction = row["whitespace_character_fraction"]
             share = f"{fraction:.1%}" if fraction is not None else "n/a (empty decoded text)"
+            unknown = row["unknown_token_fraction"]
+            unknown_share = f"{unknown:.1%}" if unknown is not None else "n/a (no generated tokens)"
             print(f"{row['condition']}: {row['samples']} samples, {row['blank_outputs']} blank, "
-                  f"{share} whitespace characters", flush=True)
+                  f"{share} whitespace characters, {unknown_share} UNK tokens", flush=True)
         print(f"Diagnostic completed: {output.resolve()}", flush=True)
     finally:
         release_model(loaded)
